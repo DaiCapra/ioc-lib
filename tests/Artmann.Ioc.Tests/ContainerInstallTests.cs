@@ -85,7 +85,7 @@ namespace Artmann.Ioc.Tests
             }
         }
 
-        // A role an installer looks services up by, as a game's tick list does.
+        // A role an installer looks services up by.
         private interface IListed
         {
         }

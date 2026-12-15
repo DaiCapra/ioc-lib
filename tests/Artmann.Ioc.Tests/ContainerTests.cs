@@ -2,7 +2,7 @@ using Artmann.Ioc;
 
 namespace Artmann.Ioc.Tests
 {
-    // What the game relies on the container to do.
+    // What the container does: registrations, decorators, initializers and disposal.
     public class ContainerTests
     {
         private interface IService

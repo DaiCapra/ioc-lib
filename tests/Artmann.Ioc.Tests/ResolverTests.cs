@@ -235,7 +235,7 @@ namespace Artmann.Ioc.Tests
             }
         }
 
-        // In the shape of the game's Container: registers itself.
+        // In the shape of an installer: registers itself.
         private sealed class OwnResolver : Resolver
         {
             public int DisposeCalls;
