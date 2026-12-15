@@ -1,0 +1,351 @@
+using System.Collections;
+
+namespace Artmann.Ioc;
+
+// A resolver that fills [Inject] members and installs its services: an installer subclasses it, registers in Setup,
+// and Install resolves every registration, then runs Init and Setup on the IDependency ones.
+// With a parent container, Install, InitOrder and GetCurrentRegistrations cover only its own registrations; the
+// parent installs its own. Its lists (GetInstancesOf, an injected IReadOnlyList<T>) hold the parent's services first,
+// then its own, leaving out a parent's service type it registers itself.
+public class Container : Resolver
+{
+    // The object being created with given objects on this thread: its inject step takes them. Only that instance
+    // sees them, so a service made while filling it doesn't.
+    [ThreadStatic] private static Pending? pending;
+
+    private readonly List<IDependency> initOrder = [];
+    private bool registered;
+    // The injected lists, one per element type. Guarded by its own lock.
+    private readonly Dictionary<Type, IServiceList> lists = [];
+
+    public Container()
+    {
+    }
+
+    // An installer subclass passes its parent through its own constructor.
+    public Container(Container? parent) : base(parent)
+    {
+    }
+
+    public bool IsInstalled { get; private set; }
+
+    // The services in the order their Init ran during the install.
+    public IReadOnlyList<IDependency> InitOrder => initOrder;
+
+    // Every registered service that is a T, each once, built if it wasn't. An IReadOnlyList<T> member or constructor
+    // parameter gets the same, as one shared list the install keeps filled (see TryUnregistered).
+    public List<T> GetInstancesOf<T>()
+    {
+        return Services([]).OfType<T>().ToList();
+    }
+
+    // Fills the [Inject] members of an object made by hand.
+    public void Inject(object? instance)
+    {
+        if (instance != null)
+        {
+            InjectAttributes(instance);
+        }
+    }
+
+    // As Inject; a member that one of the given objects fits takes that object: for what the container doesn't
+    // hold, such as the one who made the object.
+    public void Inject(object? instance, params object[] given)
+    {
+        if (instance != null)
+        {
+            Fill(instance, given, null);
+        }
+    }
+
+    // The initializer an installer registers for every object (RegisterInitializer<object>(InjectAttributes)), so
+    // that what the container makes gets its members filled.
+    public void InjectAttributes(object instance)
+    {
+        if (pending is { } current && ReferenceEquals(current.Instance, instance) && current.Owner == this)
+        {
+            Fill(instance, current.Given, current.Used);
+            return;
+        }
+
+        Fill(instance, null, null);
+    }
+
+    public void Install()
+    {
+        foreach (var _ in InstallSteps())
+        {
+        }
+    }
+
+    // Installs a service at a time: each step resolves, inits or sets up one, so a caller can spread an install over
+    // frames. Resolving a registration the first time costs the container far more than the service's constructor.
+    public IEnumerable InstallSteps()
+    {
+        if (IsInstalled)
+        {
+            yield break;
+        }
+
+        Register();
+        foreach (var step in InitializeSteps())
+        {
+            yield return step;
+        }
+
+        Installed();
+        IsInstalled = true;
+    }
+
+    // Checks what the registrations need, without making anything or running Init, and throws once listing every
+    // problem: a dependency nothing registers, a cycle, a class without exactly one public constructor, an
+    // unregistered IDependency given to more than one holder (each gets a copy, none gets Init: a forgotten
+    // registration; RegisterTransient says copies are meant) and an unregistered IDisposable (its copies are never
+    // disposed). It reads constructors, [Inject] members and decorators: what a factory lambda or an Init fetches
+    // it can't see. Runs Setup first if the install hasn't, so a test can call it on a fresh installer.
+    public void Verify()
+    {
+        Register();
+        var problems = new Verifier(this).Run();
+        if (problems.Count > 0)
+        {
+            throw new VerifyException(problems);
+        }
+    }
+
+    // Runs Init and Setup on an object made after the install.
+    public void Initialize(IDependency instance)
+    {
+        instance.Init();
+        instance.Setup();
+    }
+
+    // Where an installer registers its services.
+    protected virtual void Setup()
+    {
+    }
+
+    // Called once, when every service is resolved, inited and set up; services registered while the install ran
+    // included.
+    protected virtual void Installed()
+    {
+    }
+
+    // The initializers run as usual; the inject one takes the given objects for this object.
+    protected override void InitializeCreated(object instance, object[] given, bool[] used)
+    {
+        var previous = pending;
+        pending = new Pending(this, instance, given, used);
+        try
+        {
+            base.InitializeCreated(instance, given, used);
+        }
+        finally
+        {
+            pending = previous;
+        }
+    }
+
+    // An IReadOnlyList<T> nothing registered: the container's list of every service that is a T. It is no dependency
+    // (asking builds nothing, so it can't make a cycle or change the build order). The install fills it at the start
+    // of each wave, before Init; a list first asked for after the install is filled when it is made.
+    protected override bool TryUnregistered(Type type, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? instance)
+    {
+        if (!IsServiceList(type))
+        {
+            instance = null;
+            return false;
+        }
+
+        IServiceList list;
+        var fresh = false;
+        lock (lists)
+        {
+            if (!lists.TryGetValue(type, out list!))
+            {
+                list = (IServiceList)Activator.CreateInstance(typeof(ServiceList<>).MakeGenericType(type.GetGenericArguments()[0]))!;
+                lists[type] = list;
+                fresh = true;
+            }
+        }
+
+        if (fresh && IsInstalled)
+        {
+            list.Fill(Services([]));
+        }
+
+        instance = list;
+        return true;
+    }
+
+    internal static bool IsServiceList(Type type)
+    {
+        return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IReadOnlyList<>);
+    }
+
+    // The listed services, each once, built if they weren't: the parent's first, then this container's own.
+    // A type a container below registers is skipped here, so the override stands in for it.
+    private object[] Services(HashSet<Type> overridden)
+    {
+        var all = new List<object>();
+        if (Parent is Container up)
+        {
+            var below = new HashSet<Type>(overridden);
+            below.UnionWith(RegisteredTypes());
+            all.AddRange(up.Services(below));
+        }
+
+        all.AddRange(GetCurrentRegistrations()
+            .Where(registration => !overridden.Contains(registration.ServiceType))
+            .Select(registration => GetInstance(registration.ServiceType)));
+        return [.. all.Distinct(ReferenceEqualityComparer.Instance)];
+    }
+
+    private void RefillLists()
+    {
+        IServiceList[] all;
+        lock (lists)
+        {
+            if (lists.Count == 0)
+            {
+                return;
+            }
+
+            all = [.. lists.Values];
+        }
+
+        var services = Services([]);
+        foreach (var list in all)
+        {
+            list.Fill(services);
+        }
+    }
+
+    // The parent's registrations first, so a child of a parent that isn't installed yet still finds them.
+    private void Register()
+    {
+        if (Parent is Container up)
+        {
+            up.Register();
+        }
+
+        if (!registered)
+        {
+            registered = true;
+            Setup();
+        }
+    }
+
+    private void Fill(object instance, object[]? given, bool[]? used)
+    {
+        var type = instance.GetType();
+        foreach (var member in InjectMembers.Of(type))
+        {
+            // A member of the class's own type would resolve back into its own creation, a cycle. It happens when a
+            // base class injects a service that itself derives from that base: the member stays empty.
+            if (member.Type == type)
+            {
+                continue;
+            }
+
+            member.Set(instance, Given(member.Type, given, used) ?? GetInstance(member.Type));
+        }
+    }
+
+    private static object? Given(Type type, object[]? given, bool[]? used)
+    {
+        if (given == null)
+        {
+            return null;
+        }
+
+        var index = IndexOfGiven(type, given);
+        if (index < 0)
+        {
+            return null;
+        }
+
+        if (used != null)
+        {
+            used[index] = true;
+        }
+
+        return given[index];
+    }
+
+    // Resolving a service (and running its Init) can register more: an Init that calls RegisterSingleton. A wave
+    // repeats while the last one added registrations, so late ones get their Init and Setup too. Classes made for
+    // each holder on the way are not listed, so they don't add a wave.
+    // Within a wave, Init and Setup follow dependencies: a service comes after the ones it needs, because that is
+    // the order they finished building in. Registration order only decides between services that don't depend on
+    // each other.
+    private IEnumerable InitializeSteps()
+    {
+        var seen = new HashSet<IDependency>(ReferenceEqualityComparer.Instance);
+        int registrationCount;
+        do
+        {
+            registrationCount = GetCurrentRegistrations().Length;
+
+            // A registration a step: a service registered twice is one instance, seen once.
+            var wave = new List<IDependency>();
+            foreach (var registration in GetCurrentRegistrations())
+            {
+                if (GetInstance(registration.ServiceType) is IDependency dependency && seen.Add(dependency))
+                {
+                    wave.Add(dependency);
+                }
+
+                yield return null;
+            }
+
+            // Before any Init, so Init and Setup see every service of the wave in a list.
+            RefillLists();
+            wave = wave.OrderBy(BuildPosition).ToList();
+            foreach (var dependency in wave)
+            {
+                initOrder.Add(dependency);
+                dependency.Init();
+                yield return null;
+            }
+
+            foreach (var dependency in wave)
+            {
+                dependency.Setup();
+                yield return null;
+            }
+        } while (GetCurrentRegistrations().Length != registrationCount);
+    }
+
+    private interface IServiceList
+    {
+        void Fill(IEnumerable<object> services);
+    }
+
+    // Replaced whole on each fill, so a thread reading it while it is refilled sees the old or the new contents.
+    private sealed class ServiceList<T> : IReadOnlyList<T>, IServiceList
+    {
+        private volatile T[] items = [];
+
+        public int Count => items.Length;
+
+        public T this[int index] => items[index];
+
+        public void Fill(IEnumerable<object> services)
+        {
+            items = services.OfType<T>().ToArray();
+        }
+
+        public IEnumerator<T> GetEnumerator()
+        {
+            return ((IEnumerable<T>)items).GetEnumerator();
+        }
+
+        IEnumerator IEnumerable.GetEnumerator()
+        {
+            return GetEnumerator();
+        }
+    }
+
+    private sealed record Pending(Container Owner, object Instance, object[] Given, bool[] Used);
+}
