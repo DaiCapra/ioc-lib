@@ -351,5 +351,44 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(error.Message, Does.Contain("NoSetter.Service").And.Contain("no setter"));
         }
+
+        public class VirtualBase
+        {
+            public int Sets;
+
+            private Service _service;
+
+            [Inject]
+            public virtual Service P
+            {
+                get => _service;
+                set
+                {
+                    Sets++;
+                    _service = value;
+                }
+            }
+        }
+
+        public class VirtualDerived : VirtualBase
+        {
+            [Inject]
+            public override Service P
+            {
+                get => base.P;
+                set => base.P = value;
+            }
+        }
+
+        [Test]
+        public void An_Overridden_Inject_Property_Is_Filled_Once()
+        {
+            using var container = new TestContainer();
+            var instance = new VirtualDerived();
+
+            container.Inject(instance);
+
+            Assert.That(instance.Sets, Is.EqualTo(1));
+        }
     }
 }

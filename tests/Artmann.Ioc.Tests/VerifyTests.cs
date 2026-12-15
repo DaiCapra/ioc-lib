@@ -176,6 +176,59 @@ namespace Artmann.Ioc.Tests
             }
         }
 
+        public interface IDecoratedService
+        {
+        }
+
+        public class DecoratedService : IDecoratedService
+        {
+        }
+
+        public class PlainDecorator : Plain
+        {
+            public PlainDecorator(Plain inner, IMissing missing)
+            {
+            }
+        }
+
+        public class HoldsPlain
+        {
+            [Inject] public Plain plain;
+        }
+
+        public class ServiceDecorator : IDecoratedService
+        {
+            public ServiceDecorator(IDecoratedService inner, IMissing missing)
+            {
+            }
+        }
+
+        public class TransientWithDep
+        {
+            [Inject] public Dep dep;
+        }
+
+        public class HoldsTransientA
+        {
+            [Inject] public TransientWithDep t;
+        }
+
+        public class HoldsTransientB
+        {
+            [Inject] public TransientWithDep t;
+        }
+
+        public class VirtualHolderBase
+        {
+            [Inject] public virtual Dep D { get; set; }
+        }
+
+        public class VirtualDerivedHolder : VirtualHolderBase
+        {
+            [Inject]
+            public override Dep D { get; set; }
+        }
+
         [Test]
         public void Sound_Registrations_Pass()
         {
@@ -480,6 +533,73 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(problems, Has.Count.EqualTo(1));
             Assert.That(problems[0], Does.StartWith("Dep is not registered, so 2 holders"));
+        }
+
+        [Test]
+        public void A_Decorator_Of_An_Unregistered_Class_Is_Checked()
+        {
+            // Resolving Plain builds it once, decorated, and the decorator needs IMissing.
+            var problems = Problems(c =>
+            {
+                c.RegisterDecorator<Plain, PlainDecorator>();
+                c.RegisterSingleton<HoldsPlain>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.Contain("PlainDecorator").And.Contain("IMissing"));
+        }
+
+        [Test]
+        public void A_Decorator_Of_A_Registered_Transient_Is_Checked()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterTransient<Plain>();
+                c.RegisterDecorator<Plain, PlainDecorator>();
+                c.RegisterSingleton<HoldsPlain>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.Contain("PlainDecorator").And.Contain("IMissing"));
+        }
+
+        [Test]
+        public void A_Decorator_Of_A_Factory_Registered_Behind_An_Interface_Is_Checked()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<IDecoratedService>(() => new DecoratedService());
+                c.RegisterDecorator<IDecoratedService, ServiceDecorator>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.Contain("ServiceDecorator").And.Contain("IMissing"));
+        }
+
+        [Test]
+        public void An_Unregistered_Dependency_Inside_A_Transient_Made_For_Two_Holders_Is_Reported()
+        {
+            // Each holder gets its own TransientWithDep, and each of those its own Dep.
+            var problems = Problems(c =>
+            {
+                c.RegisterTransient<TransientWithDep>();
+                c.RegisterSingleton<HoldsTransientA>();
+                c.RegisterSingleton<HoldsTransientB>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.StartWith("Dep is not registered"));
+        }
+
+        [Test]
+        public void An_Overridden_Inject_Property_Is_One_Holder()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterInstance(new VirtualDerivedHolder());
+            });
+
+            Assert.That(problems, Is.Empty);
         }
     }
 }

@@ -692,5 +692,38 @@ namespace Artmann.Ioc.Tests
             Assert.That(child.GetInstance<HoldsListed>().all,
                 Is.EqualTo(new object[] { parent.GetInstance<ListedInParent>(), child.GetInstance<ListedInChild>() }));
         }
+
+        public interface IChildOnly
+        {
+        }
+
+        public class ChildOnly : IChildOnly
+        {
+        }
+
+        public class Copy
+        {
+            [Inject] public IChildOnly only;
+        }
+
+        public class ParentService
+        {
+            public ParentService(Copy copy)
+            {
+            }
+        }
+
+        [Test]
+        public void A_Parent_Service_Taking_A_Child_Only_Service_Through_A_Copy_Is_Reported()
+        {
+            using var parent = new TestContainer(null, c => c.RegisterSingleton<ParentService>());
+
+            using var child = new TestContainer(parent, c => c.RegisterSingleton<IChildOnly, ChildOnly>());
+
+            var e = Assert.Throws<VerifyException>(child.Verify);
+
+            Assert.That(e.Problems, Has.Count.EqualTo(1));
+            Assert.That(e.Problems[0], Does.Contain("IChildOnly"));
+        }
     }
 }

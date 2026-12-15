@@ -17,6 +17,7 @@ public class Container : Resolver
     // The services whose Init and whose Setup ran, so an install retried after one threw runs neither twice.
     private readonly HashSet<IDependency> inited = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<IDependency> setUp = new(ReferenceEqualityComparer.Instance);
+    // Set once Setup has returned, so an install retried after Setup threw runs it again.
     private bool registered;
     // The injected lists, one per element type. Guarded by its own lock.
     private readonly Dictionary<Type, IServiceList> lists = [];
@@ -173,21 +174,21 @@ public class Container : Resolver
             return false;
         }
 
+        // Filled before it is published, so a list is never seen empty by a later ask. Filling builds nothing, so it
+        // can't throw and can't make a cycle with the service that asked for it.
         IServiceList list;
-        var fresh = false;
         lock (lists)
         {
             if (!lists.TryGetValue(type, out list!))
             {
                 list = (IServiceList)Activator.CreateInstance(typeof(ServiceList<>).MakeGenericType(type.GetGenericArguments()[0]))!;
-                lists[type] = list;
-                fresh = true;
-            }
-        }
+                if (listsFilled)
+                {
+                    list.Fill(Services([], build: false));
+                }
 
-        if (fresh && listsFilled)
-        {
-            list.Fill(Services([]));
+                lists[type] = list;
+            }
         }
 
         instance = list;
@@ -199,21 +200,23 @@ public class Container : Resolver
         return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IReadOnlyList<>);
     }
 
-    // The listed services, each once, built if they weren't: the parent's first, then this container's own.
+    // The listed services, each once: the parent's first, then this container's own. With build, one that isn't
+    // built yet is built; without, it is left out (a list made on the way must not build what asked for it).
     // A type a container below registers is skipped here, so the override stands in for it.
-    private object[] Services(HashSet<Type> overridden)
+    private object[] Services(HashSet<Type> overridden, bool build = true)
     {
         var all = new List<object>();
         if (Parent is Container up)
         {
             var below = new HashSet<Type>(overridden);
             below.UnionWith(RegisteredTypes());
-            all.AddRange(up.Services(below));
+            all.AddRange(up.Services(below, build));
         }
 
         all.AddRange(GetCurrentRegistrations()
             .Where(registration => !overridden.Contains(registration.ServiceType))
-            .Select(registration => GetInstance(registration.ServiceType)));
+            .Select(registration => build ? GetInstance(registration.ServiceType) : BuiltInstance(registration.ServiceType))
+            .OfType<object>());
         return [.. all.Distinct(ReferenceEqualityComparer.Instance)];
     }
 
@@ -250,8 +253,18 @@ public class Container : Resolver
     {
         lock (children)
         {
-            children.RemoveAll(reference => !reference.TryGetTarget(out _));
-            return [.. children.Select(reference => reference.TryGetTarget(out var child) ? child : null).OfType<Container>()];
+            var alive = new List<Container>();
+            children.RemoveAll(reference =>
+            {
+                if (reference.TryGetTarget(out var child))
+                {
+                    alive.Add(child);
+                    return false;
+                }
+
+                return true;
+            });
+            return alive;
         }
     }
 
@@ -265,8 +278,8 @@ public class Container : Resolver
 
         if (!registered)
         {
-            registered = true;
             Setup();
+            registered = true;
         }
     }
 
@@ -282,29 +295,8 @@ public class Container : Resolver
                 continue;
             }
 
-            member.Set(instance, Given(member.Type, given, used) ?? GetInstance(member.Type));
+            member.Set(instance, TakeGiven(member.Type, given, used) ?? GetInstance(member.Type));
         }
-    }
-
-    private static object? Given(Type type, object[]? given, bool[]? used)
-    {
-        if (given == null)
-        {
-            return null;
-        }
-
-        var index = IndexOfGiven(type, given);
-        if (index < 0)
-        {
-            return null;
-        }
-
-        if (used != null)
-        {
-            used[index] = true;
-        }
-
-        return given[index];
     }
 
     // Resolving a service (and running its Init) can register more: an Init that calls RegisterSingleton. A wave
@@ -339,8 +331,8 @@ public class Container : Resolver
             wave = wave.OrderBy(BuildPosition).ToList();
             foreach (var dependency in wave.Where(dependency => !inited.Contains(dependency)))
             {
-                initOrder.Add(dependency);
                 dependency.Init();
+                initOrder.Add(dependency);
                 inited.Add(dependency);
                 yield return null;
             }

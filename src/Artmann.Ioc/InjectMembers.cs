@@ -19,37 +19,40 @@ internal static class InjectMembers
 
     private static Member[] Find(Type type)
     {
-        var found = new List<Member>();
-        var seen = new HashSet<(Type?, string)>();
+        var fields = new List<Member>();
+        var properties = new List<Member>();
+        // A field is told apart by the class that declares it, so a base's private field of the same name still counts.
+        // An override is the same property as the one it overrides, so a property goes by the class that first declares it.
+        var seen = new HashSet<object>();
         for (var level = type; level != null; level = level.BaseType)
         {
             foreach (var field in level.GetFields(Flags))
             {
                 if (field.IsDefined(typeof(InjectAttribute)) && seen.Add((field.DeclaringType, field.Name)))
                 {
-                    found.Add(new Member(field.Name, field.FieldType, true, field.SetValue));
+                    fields.Add(new Member(type, field.Name, field.FieldType, true, field.SetValue));
                 }
             }
-        }
 
-        for (var level = type; level != null; level = level.BaseType)
-        {
             foreach (var property in level.GetProperties(Flags))
             {
-                if (property.IsDefined(typeof(InjectAttribute)) && seen.Add((property.DeclaringType, property.Name)))
+                if (property.IsDefined(typeof(InjectAttribute)) && seen.Add(((property.GetMethod ?? property.SetMethod)!.GetBaseDefinition().DeclaringType, property.Name)))
                 {
                     // A property without a setter can't be filled: it says so instead of a reflection error.
-                    var name = property.Name;
-                    found.Add(property.CanWrite
-                        ? new Member(name, property.PropertyType, true, property.SetValue)
-                        : new Member(name, property.PropertyType, false, (_, _) => throw new InvalidOperationException(
-                            $"{type.Name}.{name} is [Inject] but has no setter, so it can't be filled.")));
+                    var member = new Member(type, property.Name, property.PropertyType, property.CanWrite, property.SetValue);
+                    properties.Add(property.CanWrite
+                        ? member
+                        : member with { Set = (_, _) => throw new InvalidOperationException(member.NoSetter) });
                 }
             }
         }
 
-        return found.ToArray();
+        return [.. fields, .. properties];
     }
 
-    public sealed record Member(string Name, Type Type, bool CanSet, Action<object, object?> Set);
+    // Owner is the type the members were found for.
+    public sealed record Member(Type Owner, string Name, Type Type, bool CanSet, Action<object, object?> Set)
+    {
+        public string NoSetter => $"{Owner.Name}.{Name} is [Inject] but has no setter, so it can't be filled.";
+    }
 }

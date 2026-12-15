@@ -130,5 +130,26 @@ namespace Artmann.Ioc.Tests
             Assert.That(second, Is.Not.SameAs(first));
             Assert.That(second.Inner, Is.Not.SameAs(first.Inner));
         }
+
+        public class PlainService
+        {
+        }
+
+        public class PlainServiceDecorator : PlainService
+        {
+            public PlainServiceDecorator(PlainService inner)
+            {
+            }
+        }
+
+        [Test]
+        public void Transient_Registered_After_Decorated_Singleton_Was_Built_Is_Refused()
+        {
+            var resolver = new Resolver();
+            resolver.RegisterDecorator<PlainService, PlainServiceDecorator>();
+            resolver.GetInstance<PlainService>();
+
+            Assert.Throws<InvalidOperationException>(() => resolver.RegisterTransient<PlainService>());
+        }
     }
 }

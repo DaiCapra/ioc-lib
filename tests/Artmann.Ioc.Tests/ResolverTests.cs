@@ -971,5 +971,52 @@ namespace Artmann.Ioc.Tests
             Assert.That(_resolver.Create<NeedsLeafAndInjected>(leaf), Is.Not.SameAs(_resolver.Create<NeedsLeafAndInjected>(leaf)));
             Assert.That(_resolver.Create<Leaf>(), Is.Not.SameAs(_resolver.Create<Leaf>()));
         }
+
+        private sealed class SlowToBuild : IDisposable
+        {
+            public static ManualResetEventSlim Entered = new();
+            public static ManualResetEventSlim Release = new();
+            public static SlowToBuild? Last;
+            public bool Disposed;
+
+            public SlowToBuild()
+            {
+                Last = this;
+                Entered.Set();
+                Release.Wait();
+            }
+
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+        }
+
+        [Test]
+        public void Singleton_Finishing_After_Dispose_Started_Is_Disposed()
+        {
+            SlowToBuild.Entered = new ManualResetEventSlim();
+            SlowToBuild.Release = new ManualResetEventSlim();
+            SlowToBuild.Last = null;
+            var resolver = new Resolver();
+            resolver.RegisterSingleton<SlowToBuild>();
+            var resolving = Task.Run(() =>
+            {
+                try
+                {
+                    resolver.GetInstance<SlowToBuild>();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+            Assert.That(SlowToBuild.Entered.Wait(5000), Is.True);
+
+            resolver.Dispose();
+            SlowToBuild.Release.Set();
+            Assert.That(resolving.Wait(5000), Is.True);
+
+            Assert.That(SlowToBuild.Last!.Disposed, Is.True);
+        }
     }
 }

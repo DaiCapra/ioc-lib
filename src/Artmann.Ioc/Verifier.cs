@@ -18,21 +18,66 @@ internal sealed class Verifier(Container container)
     // What each type needs, worked out once: a type that can't be made reports why once.
     private readonly Dictionary<Type, List<(Type Needed, string Holder)>> needs = [];
 
+    // How a resolver would satisfy a type something needs.
+    private enum How
+    {
+        // Its own registration (explicit or RegisterTransient).
+        Registered,
+        // A parent's registration.
+        Parent,
+        // An injected list: it builds nothing.
+        List,
+        // An unregistered class, made anew for each holder.
+        Copy,
+        // An unregistered class with decorators: made once, decorated, whoever asks.
+        Single,
+        // An interface or abstract class nobody registers.
+        Unmakeable,
+    }
+
+    private static How HowSatisfied(Resolver resolver, Type type)
+    {
+        if (resolver.Find(type) != null)
+        {
+            return How.Registered;
+        }
+
+        if (resolver.ParentProvides(type))
+        {
+            return How.Parent;
+        }
+
+        if (Container.IsServiceList(type))
+        {
+            return How.List;
+        }
+
+        if (!IsConcrete(type))
+        {
+            return How.Unmakeable;
+        }
+
+        return resolver.DecoratorsOf(type).Length > 0 ? How.Single : How.Copy;
+    }
+
     public List<string> Run()
     {
         foreach (var service in container.DecoratedTypes())
         {
             if (container.Find(service) == null && container.ParentProvides(service))
             {
-                problems.Add($"{service.Name} is registered in the parent, and decorators apply to the container's own "
-                    + $"registrations: register {service.Name} in the child to decorate it.");
+                problems.Add(DecoratedInParent(service));
             }
         }
 
         CheckParents();
         foreach (var registration in container.GetCurrentRegistrations())
         {
-            Walk(registration.ServiceType);
+            // One reached as a need is already walked, and walking it again would count another holder.
+            if (!done.Contains(registration.ServiceType))
+            {
+                Walk(registration.ServiceType);
+            }
         }
 
         foreach (var (type, holders) in copies)
@@ -53,22 +98,32 @@ internal sealed class Verifier(Container container)
         return problems;
     }
 
-    // A parent's service is built by the parent, so it can't take what only the child registers.
+    // A parent's service is built by the parent, so it can't take what only the child registers, however far down
+    // through copies of unregistered classes that need is.
     private void CheckParents()
     {
-        for (var up = container.Parent; up != null; up = up.Parent)
+        foreach (var up in container.Ancestors())
         {
             var parentVerifier = new Verifier((Container)up);
             foreach (var registration in up.GetCurrentRegistrations())
             {
-                foreach (var (needed, _) in parentVerifier.NeedsOf(registration.ServiceType))
+                var visited = new HashSet<Type> { registration.ServiceType };
+                var pending = new Stack<Type>([registration.ServiceType]);
+                while (pending.Count > 0)
                 {
-                    if (up.Find(needed) == null && !up.ParentProvides(needed) && !Container.IsServiceList(needed)
-                        && container.Find(needed) != null)
+                    foreach (var (needed, _) in parentVerifier.NeedsOf(pending.Pop()))
                     {
-                        var name = registration.ServiceType.Name;
-                        problems.Add($"{name} (in the parent) needs {needed.Name}, which only the child registers: "
-                            + $"the parent's {name} can't take it.");
+                        var how = HowSatisfied(up, needed);
+                        if (how is How.Copy or How.Single or How.Unmakeable && container.Find(needed) != null)
+                        {
+                            var name = registration.ServiceType.Name;
+                            problems.Add($"{name} (in the parent) needs {needed.Name}, which only the child registers: "
+                                + $"the parent's {name} can't take it.");
+                        }
+                        else if (how is How.Copy or How.Single && visited.Add(needed))
+                        {
+                            pending.Push(needed);
+                        }
                     }
                 }
             }
@@ -92,8 +147,8 @@ internal sealed class Verifier(Container container)
 
         if (!done.Add(type))
         {
-            // Each copy of an unregistered class makes its own copies of what it needs: count those holders again.
-            if (IsCopy(type))
+            // Each copy of a class makes its own copies of what it needs: count those holders again.
+            if (MadePerHolder(type))
             {
                 Recount(type, [type]);
             }
@@ -104,31 +159,21 @@ internal sealed class Verifier(Container container)
         path.Add(type);
         foreach (var (needed, holder) in NeedsOf(type))
         {
-            if (container.Find(needed) == null)
+            switch (HowSatisfied(container, needed))
             {
-                if (container.ParentProvides(needed))
-                {
+                case How.Parent or How.List:
                     continue;
-                }
-
-                // An injected list is no dependency: it builds nothing and has nothing to walk.
-                if (Container.IsServiceList(needed))
-                {
-                    continue;
-                }
-
-                if (!IsConcrete(needed))
-                {
+                case How.Unmakeable:
                     problems.Add($"{holder} needs {needed.Name}, which is not registered.");
                     continue;
-                }
+                case How.Copy:
+                    if (!copies.TryGetValue(needed, out var holders))
+                    {
+                        copies[needed] = holders = [];
+                    }
 
-                if (!copies.TryGetValue(needed, out var holders))
-                {
-                    copies[needed] = holders = [];
-                }
-
-                holders.Add(holder);
+                    holders.Add(holder);
+                    break;
             }
 
             Walk(needed);
@@ -137,10 +182,12 @@ internal sealed class Verifier(Container container)
         path.RemoveAt(path.Count - 1);
     }
 
-    // A class the container would make for each holder: unregistered here and in every parent, and concrete.
-    private bool IsCopy(Type type)
+    // True for what is made anew for each holder: an unregistered class, or a RegisterTransient one.
+    private bool MadePerHolder(Type type)
     {
-        return container.Find(type) == null && !container.ParentProvides(type) && !Container.IsServiceList(type) && IsConcrete(type);
+        return container.Find(type) is { } registration
+            ? registration.Source.Kind == Kind.Transient
+            : HowSatisfied(container, type) == How.Copy;
     }
 
     // Adds a holder for every copy a copy of the type makes, down through copies of copies.
@@ -148,13 +195,19 @@ internal sealed class Verifier(Container container)
     {
         foreach (var (needed, holder) in NeedsOf(type))
         {
-            if (IsCopy(needed) && copies.TryGetValue(needed, out var holders))
+            if (!MadePerHolder(needed))
+            {
+                continue;
+            }
+
+            if (copies.TryGetValue(needed, out var holders))
             {
                 holders.Add(holder);
-                if (visiting.Add(needed))
-                {
-                    Recount(needed, visiting);
-                }
+            }
+
+            if (visiting.Add(needed))
+            {
+                Recount(needed, visiting);
             }
         }
     }
@@ -169,38 +222,29 @@ internal sealed class Verifier(Container container)
         return found;
     }
 
-    // What a type needs, each with where it is needed. A type that can't be made says why instead.
+    // What a type needs, each with where it is needed: what is made for it, and then its decorators, which are made
+    // for any type that has them. A type that can't be made says why instead.
     private IEnumerable<(Type Needed, string Holder)> Needs(Type type)
     {
-        var registration = container.Find(type);
-        var source = registration?.Source;
-        var made = source switch
+        return Made(type).Concat(container.DecoratorsOf(type).SelectMany(decorator => Constructed(decorator, type)));
+    }
+
+    // What making the type itself takes, by how it is registered.
+    private IEnumerable<(Type, string)> Made(Type type)
+    {
+        var source = container.Find(type)?.Source;
+        return source switch
         {
-            { Kind: Kind.Construct or Kind.Transient } => source.Implementation!,
-            { Kind: Kind.Instance } => source.Instance!.GetType(),
+            { Kind: Kind.Construct or Kind.Transient } => Constructed(source.Implementation!, null),
+            { Kind: Kind.Instance } => Members(source.Instance!.GetType()),
             // A factory's object gets its members filled; what it needs to be made is out of sight.
-            { Kind: Kind.Factory } => IsConcrete(type) ? type : null,
-            _ => type,
+            { Kind: Kind.Factory } => IsConcrete(type) ? Members(type) : [],
+            _ => Constructed(type, null),
         };
-
-        if (made == null)
-        {
-            return [];
-        }
-
-        var needs = source?.Kind == Kind.Instance || source?.Kind == Kind.Factory
-            ? Members(made)
-            : Made(made, null);
-        if (registration == null || source?.Kind == Kind.Transient)
-        {
-            return needs;
-        }
-
-        return container.DecoratorsOf(type).Aggregate(needs, (all, decorator) => all.Concat(Made(decorator, type)));
     }
 
     // What making a class takes: its constructor's parameters, a decorated one aside, then its members.
-    private IEnumerable<(Type, string)> Made(Type type, Type? decorated)
+    private IEnumerable<(Type, string)> Constructed(Type type, Type? decorated)
     {
         var parameters = ParametersOf(type, out var error);
         if (error != null)
@@ -221,7 +265,7 @@ internal sealed class Verifier(Container container)
         {
             if (!member.CanSet)
             {
-                problems.Add($"{type.Name}.{member.Name} is [Inject] but has no setter, so it can't be filled.");
+                problems.Add(member.NoSetter);
                 continue;
             }
 

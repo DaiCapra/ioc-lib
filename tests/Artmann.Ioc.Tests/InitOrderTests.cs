@@ -405,5 +405,57 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(instance.Of("Dispose"), Is.Empty);
         }
+
+        private sealed class FlakyInit : IDependency
+        {
+            public static int Inits;
+
+            public void Init()
+            {
+                Inits++;
+                if (Inits == 1)
+                {
+                    throw new FormatException("first Init");
+                }
+            }
+
+            public void Setup()
+            {
+            }
+        }
+
+        [Test]
+        public void A_Retried_Install_Lists_A_Service_Whose_Init_Threw_Once_In_The_Init_Order()
+        {
+            FlakyInit.Inits = 0;
+            using var container = new TestContainer(c => c.RegisterSingleton<FlakyInit>());
+
+            Assert.Throws<FormatException>(() => container.Install());
+            container.Install();
+
+            Assert.That(container.InitOrder.Count(service => service is FlakyInit), Is.EqualTo(1));
+        }
+
+        [Test]
+        public void A_Retried_Install_Runs_Setup_Again_When_It_Threw_Halfway()
+        {
+            var fail = true;
+            using var container = new TestContainer(c =>
+            {
+                c.RegisterSingleton<A>();
+                if (fail)
+                {
+                    fail = false;
+                    throw new FormatException("first Setup");
+                }
+
+                c.RegisterSingleton<B>();
+            });
+
+            Assert.Throws<FormatException>(() => container.Install());
+            container.Install();
+
+            Assert.That(container.InitOrder.Select(service => service.GetType()), Is.EquivalentTo(new[] { typeof(A), typeof(B) }));
+        }
     }
 }

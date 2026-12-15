@@ -385,5 +385,28 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(container.GetInstance<MakesListInInit>().Made.Parts, Is.EqualTo(new[] { container.GetInstance<ListPart>() }));
         }
+
+        [Test]
+        public void A_Singleton_Registered_After_The_Install_Can_Take_A_List()
+        {
+            using var container = new TestContainer(c => c.RegisterSingleton<PartB>());
+            container.Install();
+
+            container.RegisterSingleton<ListHolder>();
+
+            Assert.That(container.GetInstance<ListHolder>().Parts.Count, Is.EqualTo(1));
+        }
+
+        [Test]
+        public void A_List_Made_After_The_Install_Holds_Only_Services_Already_Built()
+        {
+            using var container = new TestContainer(c => c.RegisterSingleton<PartB>());
+            container.Install();
+            container.RegisterSingleton<ListPart>();
+
+            var holder = container.Create<ListHolder>();
+
+            Assert.That(holder.Parts.OfType<ListPart>(), Is.Empty);
+        }
     }
 }
