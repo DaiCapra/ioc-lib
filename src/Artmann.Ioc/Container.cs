@@ -1,4 +1,5 @@
 using System.Collections;
+using System.Runtime.ExceptionServices;
 
 namespace Artmann.Ioc;
 
@@ -17,8 +18,10 @@ public class Container : Resolver
     // The services whose Init and whose Setup ran, so an install retried after one threw runs neither twice.
     private readonly HashSet<IDependency> inited = new(ReferenceEqualityComparer.Instance);
     private readonly HashSet<IDependency> setUp = new(ReferenceEqualityComparer.Instance);
-    // Set once Setup has returned, so an install retried after Setup threw runs it again.
+    // Setup runs once. If it threw, its registrations are only partly made, so the failure is kept and every later
+    // Install, InstallSteps or Verify throws it again instead of installing with some registrations missing.
     private bool registered;
+    private ExceptionDispatchInfo? setupFailure;
     // The injected lists, one per element type. Guarded by its own lock.
     private readonly Dictionary<Type, IServiceList> lists = [];
     // Set when the install first fills the lists: from then on a new list is filled when it is made.
@@ -33,13 +36,7 @@ public class Container : Resolver
     // An installer subclass passes its parent through its own constructor.
     public Container(Container? parent) : base(parent)
     {
-        if (parent != null)
-        {
-            lock (parent.children)
-            {
-                parent.children.Add(new WeakReference<Container>(this));
-            }
-        }
+        parent?.AddChild(this);
     }
 
     public bool IsInstalled { get; private set; }
@@ -174,30 +171,35 @@ public class Container : Resolver
             return false;
         }
 
-        // Filled before it is published, so a list is never seen empty by a later ask. Filling builds nothing, so it
-        // can't throw and can't make a cycle with the service that asked for it.
-        IServiceList list;
-        lock (lists)
-        {
-            if (!lists.TryGetValue(type, out list!))
-            {
-                list = (IServiceList)Activator.CreateInstance(typeof(ServiceList<>).MakeGenericType(type.GetGenericArguments()[0]))!;
-                if (listsFilled)
-                {
-                    list.Fill(Services([], build: false));
-                }
-
-                lists[type] = list;
-            }
-        }
-
-        instance = list;
+        instance = ListOf(type);
         return true;
     }
 
     internal static bool IsServiceList(Type type)
     {
         return type.IsGenericType && type.GetGenericTypeDefinition() == typeof(IReadOnlyList<>);
+    }
+
+    // Filled before it is published, so a list is never seen empty by a later ask. Filling builds nothing, so it
+    // can't throw and can't make a cycle with the service that asked for it.
+    private IServiceList ListOf(Type type)
+    {
+        lock (lists)
+        {
+            if (lists.TryGetValue(type, out var existing))
+            {
+                return existing;
+            }
+
+            var list = (IServiceList)Activator.CreateInstance(typeof(ServiceList<>).MakeGenericType(type.GetGenericArguments()[0]))!;
+            if (listsFilled)
+            {
+                list.Fill(Services([], build: false));
+            }
+
+            lists[type] = list;
+            return list;
+        }
     }
 
     // The listed services, each once: the parent's first, then this container's own. With build, one that isn't
@@ -220,16 +222,21 @@ public class Container : Resolver
         return [.. all.Distinct(ReferenceEqualityComparer.Instance)];
     }
 
-    private void RefillLists()
+    // Called by this container's own install, which marks its lists as filled.
+    private void RefillLists(bool own = true)
     {
-        listsFilled = true;
+        if (own)
+        {
+            listsFilled = true;
+        }
+
         IServiceList[] all;
         lock (lists)
         {
             all = [.. lists.Values];
         }
 
-        if (all.Length > 0)
+        if (listsFilled && !IsDisposing && all.Length > 0)
         {
             var services = Services([]);
             foreach (var list in all)
@@ -239,13 +246,18 @@ public class Container : Resolver
         }
 
         // A child that has filled its lists holds this container's services too. One that hasn't is left alone:
-        // filling would build its services before its own install.
+        // filling would build its services before its own install. Its own children are reached either way.
         foreach (var child in Children())
         {
-            if (child.listsFilled && !child.IsDisposing)
-            {
-                child.RefillLists();
-            }
+            child.RefillLists(own: false);
+        }
+    }
+
+    private void AddChild(Container child)
+    {
+        lock (children)
+        {
+            children.Add(new WeakReference<Container>(child));
         }
     }
 
@@ -256,13 +268,13 @@ public class Container : Resolver
             var alive = new List<Container>();
             children.RemoveAll(reference =>
             {
-                if (reference.TryGetTarget(out var child))
+                if (!reference.TryGetTarget(out var child))
                 {
-                    alive.Add(child);
-                    return false;
+                    return true;
                 }
 
-                return true;
+                alive.Add(child);
+                return false;
             });
             return alive;
         }
@@ -278,8 +290,22 @@ public class Container : Resolver
 
         if (!registered)
         {
-            Setup();
             registered = true;
+            RunSetup();
+        }
+
+        setupFailure?.Throw();
+    }
+
+    private void RunSetup()
+    {
+        try
+        {
+            Setup();
+        }
+        catch (Exception exception)
+        {
+            setupFailure = ExceptionDispatchInfo.Capture(exception);
         }
     }
 
@@ -312,17 +338,13 @@ public class Container : Resolver
         {
             registrationCount = GetCurrentRegistrations().Length;
 
-            // A registration a step: a service registered twice is one instance, seen once. A service set up
-            // already, in an earlier wave or an install that threw, isn't in it.
+            // A service registered twice is one instance, seen once. A service set up already, in an earlier wave or
+            // an install that threw, isn't in the wave.
             var wave = new List<IDependency>();
             var seen = new HashSet<IDependency>(ReferenceEqualityComparer.Instance);
             foreach (var registration in GetCurrentRegistrations())
             {
-                if (GetInstance(registration.ServiceType) is IDependency dependency && !setUp.Contains(dependency) && seen.Add(dependency))
-                {
-                    wave.Add(dependency);
-                }
-
+                AddWaveDependencies(registration.ServiceType, wave, seen);
                 yield return null;
             }
 
@@ -344,6 +366,20 @@ public class Container : Resolver
                 yield return null;
             }
         } while (GetCurrentRegistrations().Length != registrationCount);
+    }
+
+    // A decorated service is a chain: the inner one and any decorator that is a dependency each count.
+    private void AddWaveDependencies(Type serviceType, List<IDependency> wave, HashSet<IDependency> seen)
+    {
+        var instance = GetInstance(serviceType);
+        var chain = BuiltChain(serviceType);
+        foreach (var dependency in (chain.Length > 0 ? chain : [instance]).OfType<IDependency>())
+        {
+            if (!setUp.Contains(dependency) && seen.Add(dependency))
+            {
+                wave.Add(dependency);
+            }
+        }
     }
 
     private interface IServiceList

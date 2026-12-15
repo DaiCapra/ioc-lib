@@ -283,5 +283,107 @@ namespace Artmann.Ioc.Tests
             Assert.That(container.Log.Entries, Does.Contain("Init FailsOnce").And.Contain("Setup FailsOnce"));
             Assert.That(container.IsInstalled, Is.True);
         }
+
+        public interface IChannel
+        {
+        }
+
+        public class Channel : IChannel, IDependency
+        {
+            public int Inits;
+            public int Setups;
+
+            public void Init()
+            {
+                Inits++;
+            }
+
+            public void Setup()
+            {
+                Setups++;
+            }
+        }
+
+        // Wraps a channel and is not a dependency itself.
+        public class Relay : IChannel
+        {
+            public readonly IChannel Inner;
+
+            public Relay(IChannel inner)
+            {
+                Inner = inner;
+            }
+        }
+
+        public interface IGreeter
+        {
+            string Greet();
+        }
+
+        public class Greeter : IGreeter
+        {
+            public string Greet()
+            {
+                return "hi";
+            }
+        }
+
+        public class Shout : IGreeter
+        {
+            private readonly IGreeter _inner;
+
+            public Shout(IGreeter inner)
+            {
+                _inner = inner;
+            }
+
+            public string Greet()
+            {
+                return _inner.Greet() + "!";
+            }
+        }
+
+        [Test]
+        public void A_Decorated_Dependency_Gets_Init_And_Setup_Though_The_Decorator_Is_Not_One()
+        {
+            var channel = new Channel();
+            using var installer = new TestContainer(c =>
+            {
+                c.RegisterSingleton<IChannel>(() => channel);
+                c.RegisterDecorator<IChannel, Relay>();
+            });
+
+            installer.Install();
+
+            Assert.That(installer.GetInstance<IChannel>(), Is.InstanceOf<Relay>());
+            Assert.That(channel.Inits, Is.EqualTo(1));
+            Assert.That(channel.Setups, Is.EqualTo(1));
+        }
+
+        [Test, Timeout(10000)]
+        public void A_Setup_That_Threw_Halfway_Does_Not_Decorate_Twice_When_Retried()
+        {
+            using var container = new TestContainer(c =>
+            {
+                c.RegisterSingleton<IGreeter, Greeter>();
+                c.RegisterDecorator<IGreeter, Shout>();
+                throw new FormatException("setup");
+            });
+            Assert.Throws<FormatException>(() => container.Install());
+            Assert.Throws<FormatException>(() => container.Install());
+
+            Assert.That(container.GetInstance<IGreeter>().Greet(), Is.EqualTo("hi!"));
+        }
+
+        [Test, Timeout(10000)]
+        public void A_Failed_Setup_Is_Rethrown_By_InstallSteps_And_Verify()
+        {
+            using var container = new TestContainer(_ => throw new FormatException("setup"));
+            Assert.Throws<FormatException>(() => container.Install());
+
+            Assert.Throws<FormatException>(() => container.InstallSteps().GetEnumerator().MoveNext());
+            Assert.Throws<FormatException>(() => container.Verify());
+            Assert.That(container.IsInstalled, Is.False);
+        }
     }
 }

@@ -725,5 +725,63 @@ namespace Artmann.Ioc.Tests
             Assert.That(e.Problems, Has.Count.EqualTo(1));
             Assert.That(e.Problems[0], Does.Contain("IChildOnly"));
         }
+
+        public interface ILatePart
+        {
+        }
+
+        public class LatePart : ILatePart
+        {
+        }
+
+        public class LatePartHolder
+        {
+            public readonly IReadOnlyList<ILatePart> Parts;
+
+            public LatePartHolder(IReadOnlyList<ILatePart> parts)
+            {
+                Parts = parts;
+            }
+        }
+
+        // Registers a service in its Init, so the install needs a second wave.
+        public class LatePartMaker : IDependency
+        {
+            private readonly Container _container;
+
+            public LatePartMaker(Container container)
+            {
+                _container = container;
+            }
+
+            public void Init()
+            {
+                _container.RegisterSingleton<LatePart>();
+            }
+
+            public void Setup()
+            {
+            }
+        }
+
+        [Test, Timeout(10000)]
+        public void A_Grandchild_List_Is_Refilled_When_The_Child_Between_Has_Not_Installed()
+        {
+            using var root = new Installer(null, c =>
+            {
+                c.RegisterSingleton(() => new LatePartMaker(c));
+            });
+            using var child = new Installer(root, _ => { });
+            using var grandchild = new Installer(child, c =>
+            {
+                c.RegisterSingleton<LatePartHolder>();
+            });
+            grandchild.Install();
+            var holder = grandchild.GetInstance<LatePartHolder>();
+
+            root.Install();
+
+            Assert.That(holder.Parts.OfType<LatePart>().Count(), Is.EqualTo(1));
+        }
     }
 }

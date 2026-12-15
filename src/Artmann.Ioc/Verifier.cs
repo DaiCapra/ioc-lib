@@ -12,7 +12,6 @@ internal sealed class Verifier(Container container)
     // Types walked so far, and the ones on the current path, for cycles.
     private readonly HashSet<Type> done = [];
     private readonly List<Type> path = [];
-    private readonly HashSet<string> cycles = [];
     // For each unregistered class, the holders that get a copy of it, in the order they were found.
     private readonly Dictionary<Type, List<string>> copies = [];
     // What each type needs, worked out once: a type that can't be made reports why once.
@@ -60,6 +59,15 @@ internal sealed class Verifier(Container container)
         return resolver.DecoratorsOf(type).Length > 0 ? How.Single : How.Copy;
     }
 
+    // A class made for two services has the same problems twice: each is reported once.
+    private void Report(string problem)
+    {
+        if (!problems.Contains(problem))
+        {
+            problems.Add(problem);
+        }
+    }
+
     public List<string> Run()
     {
         foreach (var service in container.DecoratedTypes())
@@ -71,6 +79,7 @@ internal sealed class Verifier(Container container)
         }
 
         CheckParents();
+
         foreach (var registration in container.GetCurrentRegistrations())
         {
             // One reached as a need is already walked, and walking it again would count another holder.
@@ -82,20 +91,25 @@ internal sealed class Verifier(Container container)
 
         foreach (var (type, holders) in copies)
         {
-            if (typeof(IDependency).IsAssignableFrom(type) && holders.Count > 1)
-            {
-                problems.Add($"{type.Name} is not registered, so {holders.Count} holders ({string.Join(", ", holders)}) each get a "
-                    + "copy, and no copy gets Init. Register it, or RegisterTransient it if copies are meant.");
-            }
-
-            if (typeof(IDisposable).IsAssignableFrom(type))
-            {
-                problems.Add($"{type.Name} is IDisposable but not registered, so {string.Join(", ", holders)} get copies nobody "
-                    + "disposes. Register it, or RegisterTransient it if the holders dispose their own.");
-            }
+            ReportCopies(type, holders);
         }
 
         return problems;
+    }
+
+    private void ReportCopies(Type type, List<string> holders)
+    {
+        if (typeof(IDependency).IsAssignableFrom(type) && holders.Count > 1)
+        {
+            problems.Add($"{type.Name} is not registered, so {holders.Count} holders ({string.Join(", ", holders)}) each get a "
+                + "copy, and no copy gets Init. Register it, or RegisterTransient it if copies are meant.");
+        }
+
+        if (typeof(IDisposable).IsAssignableFrom(type))
+        {
+            problems.Add($"{type.Name} is IDisposable but not registered, so {string.Join(", ", holders)} get copies nobody "
+                + "disposes. Register it, or RegisterTransient it if the holders dispose their own.");
+        }
     }
 
     // A parent's service is built by the parent, so it can't take what only the child registers, however far down
@@ -107,24 +121,28 @@ internal sealed class Verifier(Container container)
             var parentVerifier = new Verifier((Container)up);
             foreach (var registration in up.GetCurrentRegistrations())
             {
-                var visited = new HashSet<Type> { registration.ServiceType };
-                var pending = new Stack<Type>([registration.ServiceType]);
-                while (pending.Count > 0)
+                CheckParentService(up, parentVerifier, registration.ServiceType);
+            }
+        }
+    }
+
+    private void CheckParentService(Resolver up, Verifier parentVerifier, Type service)
+    {
+        var visited = new HashSet<Type> { service };
+        var pending = new Stack<Type>([service]);
+        while (pending.Count > 0)
+        {
+            foreach (var (needed, _) in parentVerifier.NeedsOf(pending.Pop()))
+            {
+                var how = HowSatisfied(up, needed);
+                if (how is How.Copy or How.Single or How.Unmakeable && container.Find(needed) != null)
                 {
-                    foreach (var (needed, _) in parentVerifier.NeedsOf(pending.Pop()))
-                    {
-                        var how = HowSatisfied(up, needed);
-                        if (how is How.Copy or How.Single or How.Unmakeable && container.Find(needed) != null)
-                        {
-                            var name = registration.ServiceType.Name;
-                            problems.Add($"{name} (in the parent) needs {needed.Name}, which only the child registers: "
-                                + $"the parent's {name} can't take it.");
-                        }
-                        else if (how is How.Copy or How.Single && visited.Add(needed))
-                        {
-                            pending.Push(needed);
-                        }
-                    }
+                    problems.Add($"{service.Name} (in the parent) needs {needed.Name}, which only the child registers: "
+                        + $"the parent's {service.Name} can't take it.");
+                }
+                else if (how is How.Copy or How.Single && visited.Add(needed))
+                {
+                    pending.Push(needed);
                 }
             }
         }
@@ -135,13 +153,7 @@ internal sealed class Verifier(Container container)
         var start = path.IndexOf(type);
         if (start >= 0)
         {
-            var chain = path.Skip(start).Append(type).Select(t => t.Name);
-            var text = "Dependency cycle: " + string.Join(" -> ", chain);
-            if (cycles.Add(text))
-            {
-                problems.Add(text);
-            }
-
+            Report("Dependency cycle: " + string.Join(" -> ", path.Skip(start).Append(type).Select(t => t.Name)));
             return;
         }
 
@@ -159,27 +171,37 @@ internal sealed class Verifier(Container container)
         path.Add(type);
         foreach (var (needed, holder) in NeedsOf(type))
         {
-            switch (HowSatisfied(container, needed))
+            var how = HowSatisfied(container, needed);
+            if (how is How.Parent or How.List)
             {
-                case How.Parent or How.List:
-                    continue;
-                case How.Unmakeable:
-                    problems.Add($"{holder} needs {needed.Name}, which is not registered.");
-                    continue;
-                case How.Copy:
-                    if (!copies.TryGetValue(needed, out var holders))
-                    {
-                        copies[needed] = holders = [];
-                    }
+                continue;
+            }
 
-                    holders.Add(holder);
-                    break;
+            if (how is How.Unmakeable)
+            {
+                problems.Add($"{holder} needs {needed.Name}, which is not registered.");
+                continue;
+            }
+
+            if (how is How.Copy)
+            {
+                AddCopy(needed, holder);
             }
 
             Walk(needed);
         }
 
         path.RemoveAt(path.Count - 1);
+    }
+
+    private void AddCopy(Type type, string holder)
+    {
+        if (!copies.TryGetValue(type, out var holders))
+        {
+            copies[type] = holders = [];
+        }
+
+        holders.Add(holder);
     }
 
     // True for what is made anew for each holder: an unregistered class, or a RegisterTransient one.
@@ -212,21 +234,18 @@ internal sealed class Verifier(Container container)
         }
     }
 
+    // What a type needs, each with where it is needed: what is made for it, and then its decorators, which are made
+    // for any type that has them. A type that can't be made says why instead.
     private List<(Type Needed, string Holder)> NeedsOf(Type type)
     {
         if (!needs.TryGetValue(type, out var found))
         {
-            needs[type] = found = Needs(type).ToList();
+            needs[type] = found = Made(type)
+                .Concat(container.DecoratorsOf(type).SelectMany(decorator => Constructed(decorator, type)))
+                .ToList();
         }
 
         return found;
-    }
-
-    // What a type needs, each with where it is needed: what is made for it, and then its decorators, which are made
-    // for any type that has them. A type that can't be made says why instead.
-    private IEnumerable<(Type Needed, string Holder)> Needs(Type type)
-    {
-        return Made(type).Concat(container.DecoratorsOf(type).SelectMany(decorator => Constructed(decorator, type)));
     }
 
     // What making the type itself takes, by how it is registered.
@@ -249,7 +268,7 @@ internal sealed class Verifier(Container container)
         var parameters = ParametersOf(type, out var error);
         if (error != null)
         {
-            problems.Add(error);
+            Report(error);
             return [];
         }
 
@@ -265,7 +284,7 @@ internal sealed class Verifier(Container container)
         {
             if (!member.CanSet)
             {
-                problems.Add(member.NoSetter);
+                Report(member.NoSetter);
                 continue;
             }
 

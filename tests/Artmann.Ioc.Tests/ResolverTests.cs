@@ -1018,5 +1018,159 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(SlowToBuild.Last!.Disposed, Is.True);
         }
+
+        private static readonly TimeSpan Wait = TimeSpan.FromSeconds(10);
+
+        private sealed class Resource : IDisposable
+        {
+            public static readonly List<Resource> Made = [];
+
+            public Resource()
+            {
+                lock (Made)
+                {
+                    Made.Add(this);
+                }
+            }
+
+            public bool Disposed { get; private set; }
+
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+        }
+
+        private interface IAlias
+        {
+        }
+
+        private sealed class Shared : IAlias
+        {
+            public volatile bool Ready;
+        }
+
+        private sealed class Owned : IAlias, IDisposable
+        {
+            public bool Disposed { get; private set; }
+
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+        }
+
+        private sealed class Item
+        {
+        }
+
+        private sealed class TakesTwoItems
+        {
+            public TakesTwoItems(Item first, Item second)
+            {
+                First = first;
+                Second = second;
+            }
+
+            public Item First { get; }
+            public Item Second { get; }
+        }
+
+        [Test]
+        public void Two_Given_Objects_Of_One_Type_Fill_Two_Parameters_Of_That_Type()
+        {
+            var a = new Item();
+            var b = new Item();
+            var resolver = new Resolver();
+
+            var made = resolver.Create<TakesTwoItems>(a, b);
+
+            Assert.That(made.First, Is.SameAs(a));
+            Assert.That(made.Second, Is.SameAs(b));
+        }
+
+        [Test]
+        public void Singleton_Whose_Initializer_Throws_Is_Disposed_With_The_Resolver()
+        {
+            Resource.Made.Clear();
+            var calls = 0;
+            var resolver = new Resolver();
+            resolver.RegisterSingleton<Resource>();
+            resolver.RegisterInitializer<Resource>(_ =>
+            {
+                if (calls++ == 0)
+                {
+                    throw new InvalidOperationException("init failed");
+                }
+            });
+
+            Assert.Throws<InvalidOperationException>(() => resolver.GetInstance<Resource>());
+            resolver.GetInstance<Resource>();
+            resolver.Dispose();
+
+            Assert.That(Resource.Made, Has.Count.EqualTo(2));
+            Assert.That(Resource.Made.All(resource => resource.Disposed), Is.True, "the first, failed instance leaked");
+        }
+
+        [Test]
+        public void Two_Registrations_Returning_One_Object_Wait_For_Its_Initializer()
+        {
+            var entered = new ManualResetEventSlim();
+            var release = new ManualResetEventSlim();
+            var shared = new Shared();
+            var resolver = new Resolver();
+            resolver.RegisterSingleton<Shared>(() => shared);
+            resolver.RegisterSingleton<IAlias>(() => shared);
+            resolver.RegisterInitializer<Shared>(instance =>
+            {
+                entered.Set();
+                release.Wait(Wait);
+                instance.Ready = true;
+            });
+
+            var first = Task.Run(() => resolver.GetInstance<Shared>());
+            Assert.That(entered.Wait(Wait), Is.True);
+            var second = Task.Run(() => ((Shared)resolver.GetInstance<IAlias>()).Ready);
+
+            var returnedEarly = second.Wait(TimeSpan.FromSeconds(1));
+            release.Set();
+            Assert.That(first.Wait(Wait), Is.True);
+            Assert.That(second.Wait(Wait), Is.True);
+
+            Assert.That(returnedEarly, Is.False, "the second caller got the object before its initializer finished");
+        }
+
+        [Test]
+        public void Alias_Of_A_Registered_Instance_Is_Not_Disposed_When_Dispose_Races_It()
+        {
+            var entered = new ManualResetEventSlim();
+            var release = new ManualResetEventSlim();
+            var owned = new Owned();
+            var resolver = new Resolver();
+            resolver.RegisterInstance(owned);
+            resolver.RegisterSingleton<IAlias>(() =>
+            {
+                entered.Set();
+                release.Wait(Wait);
+                return owned;
+            });
+
+            var resolving = Task.Run(() =>
+            {
+                try
+                {
+                    resolver.GetInstance<IAlias>();
+                }
+                catch (ObjectDisposedException)
+                {
+                }
+            });
+            Assert.That(entered.Wait(Wait), Is.True);
+            resolver.Dispose();
+            release.Set();
+            Assert.That(resolving.Wait(Wait), Is.True);
+
+            Assert.That(owned.Disposed, Is.False, "an object the caller owns was disposed by the resolver");
+        }
     }
 }

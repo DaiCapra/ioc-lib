@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using System.Diagnostics.CodeAnalysis;
 using System.Reflection;
 using System.Runtime.ExceptionServices;
 using System.Text;
@@ -8,8 +9,8 @@ namespace Artmann.Ioc;
 // A reflection container: lazy singletons, classes made new for each holder, decorators and initializers.
 // A class with other than one public constructor fails when first resolved, not when registered.
 // Safe to use from several threads: each singleton is built under its own lock, and nothing else is locked while
-// constructors and initializers run. A cycle split across threads (each singleton waiting for the other one's lock)
-// deadlocks instead of throwing; a cycle on one thread throws.
+// constructors and initializers run. A cycle on one thread throws; a cycle across threads (each waiting for a lock or
+// an initializer run the other holds) throws on the thread that closes it.
 // Lock order: a registration's Gate, then registrationLock. Never take a Gate while holding registrationLock.
 // A resolver can have a parent. A type the parent registers (and this one doesn't) comes from the parent: the parent
 // builds it with its own registrations, initializers and decorators, and owns and disposes it. This one makes and
@@ -22,6 +23,11 @@ public class Resolver : IDisposable
     // The services each thread is building, so a cycle throws instead of overflowing the stack.
     [ThreadStatic] private static List<Frame>? building;
 
+    // Who waits for what across threads, so a loop of waits throws instead of hanging. Waits are by thread id; what is
+    // awaited is a Registration (its Gate) or an InitRun. A leaf lock: nothing else is taken or called while held.
+    private static readonly Lock graph = new();
+    private static readonly Dictionary<int, object> waits = [];
+
     // Whoever answers for the types this resolver doesn't register itself; null for a root.
     private readonly Resolver? parent;
 
@@ -32,9 +38,10 @@ public class Resolver : IDisposable
     private readonly Lock registrationLock = new();
     private readonly ConcurrentDictionary<Type, Type[]> decorators = new();
     private volatile Action<object>[] initializers = [];
-    // Singletons the initializers ran on, so an alias (a Func<T> returning one) doesn't initialize it again.
-    // Copies per holder aren't kept: nothing else holds them. Its own lock.
-    private readonly HashSet<object> initialized = new(ReferenceEqualityComparer.Instance);
+    // Singletons the initializers ran or are running on, so an alias (a Func<T> returning one) doesn't initialize it
+    // again, and waits for the first run to finish. Copies per holder aren't kept: nothing else holds them. Its own
+    // lock, never held while initializers run.
+    private readonly Dictionary<object, InitRun> initialized = new(ReferenceEqualityComparer.Instance);
     // IDisposable singletons this resolver made, in the order they were made. Its own lock.
     private readonly List<object> created = [];
     // Where each singleton finished building. A service finishes after what it needs, so this is a dependency
@@ -45,7 +52,7 @@ public class Resolver : IDisposable
     // Set when Dispose has finished: from then on every GetInstance throws.
     private volatile bool disposed;
 
-    public Resolver()
+    public Resolver() : this(null)
     {
     }
 
@@ -112,7 +119,7 @@ public class Resolver : IDisposable
         }
 
         // Under the build lock, so a decorated class can't finish building as a singleton while it changes.
-        lock (existing.Gate)
+        using (Hold(existing))
         {
             lock (registrationLock)
             {
@@ -151,7 +158,7 @@ public class Resolver : IDisposable
 
         // Under the service's build lock, so it can't be built halfway through. The lock is taken after
         // registrationLock is let go: a build holds its Gate and may then take registrationLock.
-        lock (registration.Gate)
+        using (Hold(registration))
         {
             ThrowIfBuilt(registration, "decorated");
             AddDecorator(service, typeof(TDecorator));
@@ -162,17 +169,7 @@ public class Resolver : IDisposable
     public void RegisterInitializer<T>(Action<T> initializer) where T : class
     {
         ArgumentNullException.ThrowIfNull(initializer);
-        // By T, not by the delegate's own type: an Action<object> passed for a narrower T must still only see Ts.
-        Action<object> wrapped = typeof(T) == typeof(object)
-            ? (Action<object>)(object)initializer
-            : instance =>
-            {
-                if (instance is T typed)
-                {
-                    initializer(typed);
-                }
-            };
-
+        var wrapped = WrapInitializer(initializer);
         lock (registrationLock)
         {
             initializers = [.. initializers, wrapped];
@@ -277,7 +274,7 @@ public class Resolver : IDisposable
     }
 
     // A hook for a subclass to answer a type nothing registers, before the resolver would create it as a class.
-    protected virtual bool TryUnregistered(Type type, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? instance)
+    protected virtual bool TryUnregistered(Type type, [NotNullWhen(true)] out object? instance)
     {
         instance = null;
         return false;
@@ -341,7 +338,8 @@ public class Resolver : IDisposable
         return plan.Parameters;
     }
 
-    // The first given object that fits the type, marked in used; null when none fits or nothing is given.
+    // The first given object that fits the type and isn't used yet, else the first that fits, marked in used; null when
+    // none fits or nothing is given. So two given objects of one type fill two parameters of that type.
     internal static object? TakeGiven(Type type, object[]? given, bool[]? used)
     {
         if (given == null)
@@ -349,7 +347,20 @@ public class Resolver : IDisposable
             return null;
         }
 
-        var index = Array.FindIndex(given, type.IsInstanceOfType);
+        var index = -1;
+        for (var i = 0; used != null && i < given.Length && index < 0; i++)
+        {
+            if (!used[i] && type.IsInstanceOfType(given[i]))
+            {
+                index = i;
+            }
+        }
+
+        if (index < 0)
+        {
+            index = Array.FindIndex(given, type.IsInstanceOfType);
+        }
+
         if (index < 0)
         {
             return null;
@@ -367,6 +378,13 @@ public class Resolver : IDisposable
     internal object? BuiltInstance(Type type)
     {
         return Find(type)?.Instance;
+    }
+
+    // The objects this resolver's own registration of the type built, innermost first and the service itself last;
+    // empty until it is built. A decorated service is more than one.
+    internal object[] BuiltChain(Type type)
+    {
+        return Find(type) is { Instance: not null } registration ? registration.Chain : [];
     }
 
     // The parent, its parent and so on.
@@ -400,13 +418,18 @@ public class Resolver : IDisposable
 
         ObjectDisposedException.ThrowIf(disposing, this);
         using var scope = Enter(type);
-        if (given == null)
-        {
-            var instance = CreateObject(type, null, null, null, null);
-            RunInitializers(instance);
-            return instance;
-        }
+        return given == null ? CreateWithoutGiven(type) : CreateWithGiven(type, given);
+    }
 
+    private object CreateWithoutGiven(Type type)
+    {
+        var instance = CreateObject(type, null, null, null, null);
+        RunInitializers(instance);
+        return instance;
+    }
+
+    private object CreateWithGiven(Type type, object[] given)
+    {
         var used = new bool[given.Length];
         var made = CreateObject(type, null, null, given, used);
         InitializeCreated(made, given, used);
@@ -422,17 +445,9 @@ public class Resolver : IDisposable
 
     private void DisposeOwned(object[] owned)
     {
-        var skip = new HashSet<object>(ReferenceEqualityComparer.Instance) { this };
-        foreach (var registration in GetCurrentRegistrations())
-        {
-            if (registration.Source is { Kind: Kind.Instance, Instance: { } instance })
-            {
-                skip.Add(instance);
-            }
-        }
-
         // An object tracked twice (a Func<T> alias returns one built already) keeps its first place.
-        var unique = owned.Where(skip.Add).ToList();
+        var seen = NotOwned();
+        var unique = owned.Where(seen.Add).ToList();
         List<Exception>? errors = null;
         for (var i = unique.Count - 1; i >= 0; i--)
         {
@@ -458,6 +473,21 @@ public class Resolver : IDisposable
         }
     }
 
+    // The resolver itself and the registered instances stay their owner's: never disposed here.
+    private HashSet<object> NotOwned()
+    {
+        var skip = new HashSet<object>(ReferenceEqualityComparer.Instance) { this };
+        foreach (var registration in GetCurrentRegistrations())
+        {
+            if (registration.Source is { Kind: Kind.Instance, Instance: { } instance })
+            {
+                skip.Add(instance);
+            }
+        }
+
+        return skip;
+    }
+
     private void Register(Type service, Source source)
     {
         Registration? existing;
@@ -473,7 +503,7 @@ public class Resolver : IDisposable
         }
 
         // An override keeps the registration's place in the order; only how it is built changes.
-        lock (existing.Gate)
+        using (Hold(existing))
         {
             ThrowIfBuilt(existing, "replaced");
             existing.Source = source;
@@ -501,10 +531,10 @@ public class Resolver : IDisposable
     }
 
     // Whoever resolved the service already would keep the old object, so the change would only half apply.
-    // The same goes for a class made for each holder that was handed out: each holder has its own.
+    // The same goes for a class made for each holder that was handed out or is being made: each holder has its own.
     private static void ThrowIfBuilt(Registration registration, string change)
     {
-        if (registration.Instance != null || registration.HandedOut)
+        if (registration.Instance != null || registration.HandedOut || registration.Making > 0)
         {
             throw new InvalidOperationException($"{registration.ServiceType.Name} can't be {change}: it has already been created.");
         }
@@ -513,8 +543,7 @@ public class Resolver : IDisposable
     private object Resolve(Type type, Registration? registration)
     {
         ObjectDisposedException.ThrowIf(disposing, this);
-        // Not registered here (a copy made earlier doesn't count): a parent that registers it builds and owns it.
-        if (parent != null && registration is not { Explicit: true } && ParentProvides(type))
+        if (IsFromParent(type, registration))
         {
             return ResolveFromParent(type);
         }
@@ -529,20 +558,28 @@ public class Resolver : IDisposable
         try
         {
             using var scope = Enter(type);
-            // A class made for each holder: new each time, its decorators too when it was registered as one. A
-            // decorated class nobody registered is built once, as the decorated service.
-            if (registration.Source.Kind == Kind.Transient && (registration.Intended || !decorators.ContainsKey(type)))
-            {
-                return ResolveTransient(type, registration);
-            }
-
-            return Build(registration);
+            return IsMadeForEachHolder(type, registration)
+                ? ResolveTransient(type, registration)
+                : Build(registration);
         }
         catch when (added)
         {
             Forget(registration);
             throw;
         }
+    }
+
+    // Not registered here (a copy made earlier doesn't count): a parent that registers it builds and owns it.
+    private bool IsFromParent(Type type, Registration? registration)
+    {
+        return parent != null && registration is not { Explicit: true } && ParentProvides(type);
+    }
+
+    // A class made for each holder: new each time, its decorators too when it was registered as one. A decorated
+    // class nobody registered is built once, as the decorated service.
+    private bool IsMadeForEachHolder(Type type, Registration registration)
+    {
+        return registration.Source.Kind == Kind.Transient && (registration.Intended || !decorators.ContainsKey(type));
     }
 
     private object ResolveFromParent(Type type)
@@ -557,11 +594,37 @@ public class Resolver : IDisposable
 
     private object ResolveTransient(Type type, Registration registration)
     {
-        var instance = CreateObject(registration.Source.Implementation!, null, null, null, null);
-        RunInitializers(instance);
-        instance = Decorate(type, instance, RunInitializers);
-        registration.HandedOut = true;
-        return instance;
+        // Counted as being made before building, with the decorators it will get: a decorator registered meanwhile is
+        // refused, not lost. Under the Gate, which RegisterDecorator holds when it checks.
+        Type[] chain;
+        using (Hold(registration))
+        {
+            registration.Making++;
+            chain = DecoratorsOf(type);
+        }
+
+        var made = false;
+        try
+        {
+            var instance = CreateObject(registration.Source.Implementation!, null, null, null, null);
+            RunInitializers(instance);
+            var decorated = Decorate(chain, type, instance, RunInitializers);
+            made = true;
+            return decorated;
+        }
+        finally
+        {
+            // Only a build that finished counts as handed out, so a failed first resolve still leaves no entry (see
+            // Forget), and one failing build can't undo another's.
+            using (Hold(registration))
+            {
+                registration.Making--;
+                if (made)
+                {
+                    registration.HandedOut = true;
+                }
+            }
+        }
     }
 
     // A class that couldn't be created the first time leaves no entry behind, so a later resolve starts clean.
@@ -569,7 +632,7 @@ public class Resolver : IDisposable
     {
         lock (registrationLock)
         {
-            if (registration is { Listed: false, Intended: false, Instance: null, HandedOut: false, Source.Kind: Kind.Transient }
+            if (registration is { Listed: false, Intended: false, Instance: null, HandedOut: false, Making: 0, Source.Kind: Kind.Transient }
                 && registrations.TryGetValue(registration.ServiceType, out var current) && current == registration)
             {
                 registrations.TryRemove(registration.ServiceType, out _);
@@ -579,7 +642,7 @@ public class Resolver : IDisposable
 
     private object Build(Registration registration)
     {
-        lock (registration.Gate)
+        using (Hold(registration))
         {
             if (registration.Instance is { } existing)
             {
@@ -587,23 +650,33 @@ public class Resolver : IDisposable
             }
 
             // Read under the lock: an override may have landed since the caller looked.
-            var instance = CreateFrom(registration.ServiceType, registration.Source);
-            instance = Decorate(registration.ServiceType, instance, FinishSingleton);
+            var inner = CreateFrom(registration.ServiceType, registration.Source);
+            var chain = new List<object> { inner };
+            var instance = Decorate(DecoratorsOf(registration.ServiceType), registration.ServiceType, inner, wrapper =>
+            {
+                FinishSingleton(wrapper);
+                chain.Add(wrapper);
+            });
 
+            // Every object of the chain is a singleton built here, the inner one first.
             lock (built)
             {
-                built.TryAdd(instance, built.Count);
+                foreach (var made in chain)
+                {
+                    built.TryAdd(made, built.Count);
+                }
             }
 
+            registration.Chain = [.. chain];
             registration.Instance = instance;
             return instance;
         }
     }
 
     // Wraps the instance in the service's decorators, first registered innermost; initialize runs on each wrapper.
-    private object Decorate(Type service, object instance, Action<object> initialize)
+    private object Decorate(Type[] chain, Type service, object instance, Action<object> initialize)
     {
-        foreach (var decorator in DecoratorsOf(service))
+        foreach (var decorator in chain)
         {
             instance = CreateObject(decorator, service, instance, null, null);
             initialize(instance);
@@ -612,11 +685,12 @@ public class Resolver : IDisposable
         return instance;
     }
 
-    // A singleton is initialized once and disposed with the resolver.
+    // A singleton is initialized once and disposed with the resolver. Tracked first, so one whose initializers throw
+    // is still disposed with the resolver.
     private void FinishSingleton(object instance)
     {
-        InitializeOnce(instance);
         Track(instance);
+        InitializeOnce(instance);
     }
 
     private object CreateFrom(Type service, Source source)
@@ -628,22 +702,26 @@ public class Resolver : IDisposable
                 InitializeOnce(source.Instance!);
                 return source.Instance!;
             case Kind.Factory:
-                var made = source.Factory!() ?? throw new InvalidOperationException($"The factory for {service.Name} returned null.");
-                // A parent's singleton was initialized there, and the parent disposes it.
-                if (ParentBuilt(made))
-                {
-                    return made;
-                }
-
-                // An alias returns a singleton this resolver built already: InitializeOnce skips it.
-                InitializeOnce(made);
-                Track(made);
-                return made;
+                return CreateFromFactory(service, source.Factory!);
             default:
                 var instance = CreateObject(source.Implementation!, null, null, null, null);
                 FinishSingleton(instance);
                 return instance;
         }
+    }
+
+    private object CreateFromFactory(Type service, Func<object> factory)
+    {
+        var made = factory() ?? throw new InvalidOperationException($"The factory for {service.Name} returned null.");
+        // A parent's singleton was initialized there, and the parent disposes it.
+        if (ParentBuilt(made))
+        {
+            return made;
+        }
+
+        // An alias returns a singleton this resolver built already: InitializeOnce skips it.
+        FinishSingleton(made);
+        return made;
     }
 
     private Registration AutoRegister(Type type, out bool added)
@@ -655,7 +733,9 @@ public class Resolver : IDisposable
                 $"{type.Name} is not registered, and only a concrete class can be created without a registration.");
         }
 
+        // Throws why the type can't be made, before anything is registered.
         GetPlan(type);
+
         lock (registrationLock)
         {
             if (registrations.TryGetValue(type, out var existing))
@@ -694,30 +774,64 @@ public class Resolver : IDisposable
         }
     }
 
-    // For singletons only: runs once per singleton, never when a built one is read.
+    // For singletons only: runs once per singleton, never when a built one is read. A caller that finds another
+    // thread running them waits for it, and sees its exception; the thread running them passes (an initializer that
+    // resolves an alias of the same object).
     private void InitializeOnce(object instance)
     {
+        var mine = new InitRun(Environment.CurrentManagedThreadId, instance.GetType());
+        InitRun? other;
         lock (initialized)
         {
-            if (!initialized.Add(instance))
+            if (!initialized.TryGetValue(instance, out other))
             {
-                return;
+                initialized[instance] = mine;
             }
+        }
+
+        if (other != null)
+        {
+            AwaitInitRun(other);
+            return;
         }
 
         try
         {
             RunInitializers(instance);
         }
-        catch
+        catch (Exception e)
         {
             // Not built, so the next resolve initializes it again.
+            mine.Failure = e;
             lock (initialized)
             {
                 initialized.Remove(instance);
             }
 
             throw;
+        }
+        finally
+        {
+            mine.Done.Set();
+        }
+    }
+
+    // Waits for another thread's run of the initializers, then rethrows its failure. This thread's own run passes.
+    private static void AwaitInitRun(InitRun other)
+    {
+        if (other.Thread == Environment.CurrentManagedThreadId)
+        {
+            return;
+        }
+
+        if (!other.Done.IsSet)
+        {
+            BlockOn(other, () => other.Done.Wait());
+        }
+
+        if (other.Failure != null)
+        {
+            ExceptionDispatchInfo.Throw(other.Failure);
         }
     }
 
@@ -738,13 +852,132 @@ public class Resolver : IDisposable
         }
 
         // Dispose already took its list, so nothing would dispose this one: do it here, and fail the build. A
-        // singleton built already (a Func<T> alias returns one) is in that list, so it isn't disposed twice.
-        if (BuildPosition(instance) == int.MaxValue)
+        // singleton built already (a Func<T> alias returns one) is in that list, so it isn't disposed twice, and what
+        // DisposeOwned leaves alone stays alone.
+        if (BuildPosition(instance) == int.MaxValue && !NotOwned().Contains(instance))
         {
             disposable.Dispose();
         }
 
         throw new ObjectDisposedException(GetType().Name);
+    }
+
+    // Takes the registration's Gate until the scope is disposed. A thread that owns it already takes it again (the
+    // Gate is re-entrant). A wait that would close a loop across threads throws instead of blocking.
+    private static GateScope Hold(Registration registration)
+    {
+        var me = Environment.CurrentManagedThreadId;
+        if (!registration.Gate.TryEnter())
+        {
+            BlockOn(registration, () => registration.Gate.Enter());
+        }
+
+        lock (graph)
+        {
+            registration.GateOwner = me;
+            registration.GateDepth++;
+        }
+
+        return new GateScope(registration);
+    }
+
+    // Clears the owner on the outermost release, before the Gate goes.
+    private static void Release(Registration registration)
+    {
+        lock (graph)
+        {
+            if (--registration.GateDepth == 0)
+            {
+                registration.GateOwner = 0;
+            }
+        }
+
+        registration.Gate.Exit();
+    }
+
+    // Runs a blocking wait with awaited recorded as what this thread waits for, so a loop of waits throws (see BeginWait).
+    private static void BlockOn(object awaited, Action wait)
+    {
+        BeginWait(awaited);
+        try
+        {
+            wait();
+        }
+        finally
+        {
+            EndWait();
+        }
+    }
+
+    // Records that this thread is about to wait for the Gate or run, and throws if the owners' waits lead back here.
+    private static void BeginWait(object awaited)
+    {
+        var me = Environment.CurrentManagedThreadId;
+        string? cycle;
+        lock (graph)
+        {
+            cycle = FindCycle(me, awaited);
+            if (cycle == null)
+            {
+                waits[me] = awaited;
+            }
+        }
+
+        if (cycle != null)
+        {
+            throw new InvalidOperationException($"Dependency cycle across threads: {cycle}");
+        }
+    }
+
+    private static void EndWait()
+    {
+        lock (graph)
+        {
+            waits.Remove(Environment.CurrentManagedThreadId);
+        }
+    }
+
+    // Follows owner, then what the owner waits for, and so on; the loop if it comes back to this thread. Under graph.
+    private static string? FindCycle(int me, object awaited)
+    {
+        var names = new List<string>();
+        var seen = new HashSet<object>(ReferenceEqualityComparer.Instance);
+        var node = awaited;
+        while (seen.Add(node))
+        {
+            names.Add(NameOf(node));
+            var owner = OwnerOf(node);
+            if (owner == me)
+            {
+                names.Add(names[0]);
+                return string.Join(" -> ", names);
+            }
+
+            if (owner == 0 || !waits.TryGetValue(owner, out var next))
+            {
+                return null;
+            }
+
+            node = next;
+        }
+
+        return null;
+    }
+
+    private static string NameOf(object node)
+    {
+        return node is Registration registration ? registration.ServiceType.Name : ((InitRun)node).Type.Name;
+    }
+
+    // The thread holding a registration's Gate, or the thread running an initializer run that isn't done; 0 for neither.
+    private static int OwnerOf(object node)
+    {
+        return node switch
+        {
+            Registration held => held.GateOwner,
+            InitRun run when !run.Done.IsSet => run.Thread,
+            _ => 0,
+        };
     }
 
     // Marks the type as being built on this thread until the scope is disposed.
@@ -797,8 +1030,23 @@ public class Resolver : IDisposable
             return Plan.Failed($"{type.Name} has {constructors.Length} public constructors; it needs exactly one to be created.");
         }
 
-        var parameters = constructors[0].GetParameters().Select(parameter => parameter.ParameterType).ToArray();
-        return new Plan(constructors[0], parameters, null);
+        var constructor = constructors[0];
+        var parameters = constructor.GetParameters().Select(parameter => parameter.ParameterType).ToArray();
+        return new Plan(constructor, parameters, null);
+    }
+
+    private static Action<object> WrapInitializer<T>(Action<T> initializer) where T : class
+    {
+        // By T, not by the delegate's own type: an Action<object> passed for a narrower T must still only see Ts.
+        return typeof(T) == typeof(object)
+            ? (Action<object>)(object)initializer
+            : instance =>
+            {
+                if (instance is T typed)
+                {
+                    initializer(typed);
+                }
+            };
     }
 
     // A class the container may make up on its own. Not object, a string, an array or a delegate: a parameter of
@@ -817,8 +1065,15 @@ public class Resolver : IDisposable
         internal volatile Source Source;
         // The built singleton; null until then, and always for a class made for each holder.
         internal volatile object? Instance;
+        // The built singleton and what it decorates, innermost first, Instance last; set just before Instance.
+        internal volatile object[] Chain = [];
         // True once a class made for each holder has been made for someone.
         internal volatile bool HandedOut;
+        // How many of it are being made now. Changed under the Gate.
+        internal volatile int Making;
+        // The thread that holds the Gate and how many times it took it; 0 when free. Changed under graph.
+        internal int GateOwner;
+        internal int GateDepth;
         // True when it is in the registration order: registered explicitly. Changed under registrationLock.
         internal bool Listed;
         // True for RegisterTransient: made for each holder on purpose. Changed under registrationLock.
@@ -855,9 +1110,25 @@ public class Resolver : IDisposable
         }
     }
 
+    // One run of the initializers on an object: who runs it, when it is done and how it failed.
+    private sealed class InitRun(int thread, Type type)
+    {
+        public int Thread { get; } = thread;
+        public Type Type { get; } = type;
+        public ManualResetEventSlim Done { get; } = new();
+        public volatile Exception? Failure;
+    }
+
+    private readonly struct GateScope(Registration registration) : IDisposable
+    {
+        public void Dispose()
+        {
+            Release(registration);
+        }
+    }
+
     private readonly record struct Frame(Resolver Owner, Type Type);
 
-    // Pops the frame Enter pushed.
     private readonly struct Scope(List<Frame> stack) : IDisposable
     {
         public void Dispose()

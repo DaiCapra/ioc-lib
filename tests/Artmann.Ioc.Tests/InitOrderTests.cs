@@ -437,25 +437,22 @@ namespace Artmann.Ioc.Tests
         }
 
         [Test]
-        public void A_Retried_Install_Runs_Setup_Again_When_It_Threw_Halfway()
+        public void A_Retried_Install_Rethrows_When_Setup_Threw()
         {
-            var fail = true;
+            var runs = 0;
             using var container = new TestContainer(c =>
             {
+                runs++;
                 c.RegisterSingleton<A>();
-                if (fail)
-                {
-                    fail = false;
-                    throw new FormatException("first Setup");
-                }
-
-                c.RegisterSingleton<B>();
+                throw new FormatException("first Setup");
             });
 
             Assert.Throws<FormatException>(() => container.Install());
-            container.Install();
+            var again = Assert.Throws<FormatException>(() => container.Install());
 
-            Assert.That(container.InitOrder.Select(service => service.GetType()), Is.EquivalentTo(new[] { typeof(A), typeof(B) }));
+            Assert.That(again!.Message, Is.EqualTo("first Setup"));
+            Assert.That(runs, Is.EqualTo(1));
+            Assert.That(container.IsInstalled, Is.False);
         }
     }
 }

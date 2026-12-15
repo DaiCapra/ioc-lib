@@ -601,5 +601,168 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(problems, Is.Empty);
         }
+
+        public class Other
+        {
+        }
+
+        // A base with a setter nobody outside can see.
+        public class PrivateSetBase
+        {
+            [Inject] public Plain P { get; private set; }
+        }
+
+        public class PrivateSetDerived : PrivateSetBase
+        {
+        }
+
+        // A base with a setter, overridden for its getter only.
+        public class GetterOverrideBase
+        {
+            private Plain _p;
+
+            [Inject]
+            public virtual Plain P
+            {
+                get => _p;
+                set => _p = value;
+            }
+        }
+
+        public class GetterOverrideDerived : GetterOverrideBase
+        {
+            public override Plain P => base.P;
+        }
+
+        public static readonly List<string> Made = [];
+
+        public class MadeA
+        {
+            public MadeA()
+            {
+                Made.Add("A");
+            }
+        }
+
+        public class MadeB
+        {
+            public MadeB()
+            {
+                Made.Add("B");
+            }
+        }
+
+        public class MadeC
+        {
+            public MadeC()
+            {
+                Made.Add("C");
+            }
+        }
+
+        public class FieldOrderBase
+        {
+            [Inject] private MadeB first;
+            [Inject] public MadeC second;
+        }
+
+        public class FieldOrderDerived : FieldOrderBase
+        {
+            [Inject] private MadeA own;
+        }
+
+
+        public interface IFirst
+        {
+        }
+
+        public interface ISecond
+        {
+        }
+
+        public class Both : IFirst, ISecond
+        {
+            public Both()
+            {
+            }
+
+            public Both(Plain plain)
+            {
+            }
+        }
+
+        [Test]
+        public void A_Base_Property_With_A_Private_Setter_Is_Filled_On_A_Derived_Instance()
+        {
+            using var container = new TestContainer(c => c.RegisterSingleton<Plain>());
+            var instance = new PrivateSetDerived();
+
+            container.Inject(instance);
+
+            Assert.That(instance.P, Is.Not.Null);
+        }
+
+        [Test]
+        public void A_Base_Property_With_A_Private_Setter_Is_Not_Reported_By_Verify()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<Plain>();
+                c.RegisterSingleton<PrivateSetDerived>();
+            });
+
+            Assert.That(problems, Is.Empty);
+        }
+
+        [Test]
+        public void A_Getter_Only_Override_Of_An_Inject_Property_With_A_Setter_Is_Filled()
+        {
+            using var container = new TestContainer(c => c.RegisterSingleton<Plain>());
+            var instance = new GetterOverrideDerived();
+
+            container.Inject(instance);
+
+            Assert.That(instance.P, Is.Not.Null);
+        }
+
+        [Test]
+        public void A_Getter_Only_Override_Of_An_Inject_Property_With_A_Setter_Is_Not_Reported_By_Verify()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<Plain>();
+                c.RegisterSingleton<GetterOverrideDerived>();
+            });
+
+            Assert.That(problems, Is.Empty);
+        }
+
+        [Test]
+        public void Fields_Are_Found_From_The_Class_Up_To_Its_Bases_In_Declaration_Order()
+        {
+            Made.Clear();
+            using var container = new TestContainer(c =>
+            {
+                c.RegisterSingleton<MadeA>();
+                c.RegisterSingleton<MadeB>();
+                c.RegisterSingleton<MadeC>();
+            });
+
+            container.Inject(new FieldOrderDerived());
+
+            Assert.That(Made, Is.EqualTo(new[] { "A", "B", "C" }));
+        }
+
+        [Test]
+        public void A_Class_Two_Services_Are_Made_From_Reports_Its_Constructor_Error_Once()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<IFirst, Both>();
+                c.RegisterSingleton<ISecond, Both>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+        }
     }
 }
