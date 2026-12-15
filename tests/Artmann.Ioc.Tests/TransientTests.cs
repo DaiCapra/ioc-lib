@@ -102,5 +102,33 @@ namespace Artmann.Ioc.Tests
             Assert.That(container.GetInstance<Copy>(), Is.SameAs(container.GetInstance<Copy>()));
             Assert.That(container.GetCurrentRegistrations().Select(r => r.ServiceType), Is.EqualTo(new[] { typeof(Copy) }));
         }
+
+        public class Wrapped
+        {
+        }
+
+        public class Wrapper : Wrapped
+        {
+            public Wrapper(Wrapped inner)
+            {
+                Inner = inner;
+            }
+
+            public Wrapped Inner { get; }
+        }
+
+        [Test]
+        public void A_Decorated_Transient_Is_New_And_Wrapped_Each_Time()
+        {
+            using var container = new Container();
+            container.RegisterTransient<Wrapped>();
+            container.RegisterDecorator<Wrapped, Wrapper>();
+
+            var first = (Wrapper)container.GetInstance<Wrapped>();
+            var second = (Wrapper)container.GetInstance<Wrapped>();
+
+            Assert.That(second, Is.Not.SameAs(first));
+            Assert.That(second.Inner, Is.Not.SameAs(first.Inner));
+        }
     }
 }

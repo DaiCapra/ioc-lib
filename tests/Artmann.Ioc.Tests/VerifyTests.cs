@@ -434,5 +434,52 @@ namespace Artmann.Ioc.Tests
                 c.RegisterSingleton<Dep>();
             }), Is.Empty);
         }
+
+        public class GetterOnly
+        {
+            [Inject] public Dep Dep { get; }
+        }
+
+        public class CopyHolder
+        {
+            [Inject] public Dep dep;
+        }
+
+        public class HoldsCopyHolderA
+        {
+            [Inject] public CopyHolder holder;
+        }
+
+        public class HoldsCopyHolderB
+        {
+            [Inject] public CopyHolder holder;
+        }
+
+        [Test]
+        public void An_Inject_Property_Without_A_Setter_Is_Reported()
+        {
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<Dep>();
+                c.RegisterSingleton<GetterOnly>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.Contain("GetterOnly.Dep").And.Contain("no setter"));
+        }
+
+        [Test]
+        public void Each_Copy_Of_A_Class_Counts_The_Copies_It_Makes()
+        {
+            // Two holders each get a CopyHolder, and each CopyHolder its own Dep: two copies of an IDependency.
+            var problems = Problems(c =>
+            {
+                c.RegisterSingleton<HoldsCopyHolderA>();
+                c.RegisterSingleton<HoldsCopyHolderB>();
+            });
+
+            Assert.That(problems, Has.Count.EqualTo(1));
+            Assert.That(problems[0], Does.StartWith("Dep is not registered, so 2 holders"));
+        }
     }
 }

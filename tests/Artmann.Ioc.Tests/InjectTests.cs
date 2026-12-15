@@ -336,5 +336,20 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(seen, Is.SameAs(container.GetInstance<Service>()));
         }
+
+        public class NoSetter
+        {
+            [Inject] public Service Service { get; }
+        }
+
+        [Test]
+        public void An_Inject_Property_Without_A_Setter_Throws_Naming_It()
+        {
+            using var container = new TestContainer();
+
+            var error = Assert.Throws<InvalidOperationException>(() => container.Create<NoSetter>());
+
+            Assert.That(error.Message, Does.Contain("NoSetter.Service").And.Contain("no setter"));
+        }
     }
 }

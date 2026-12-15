@@ -236,5 +236,52 @@ namespace Artmann.Ioc.Tests
 
             Assert.That(error.InnerExceptions, Has.Count.EqualTo(2));
         }
+
+        // Its Init throws the first time.
+        private sealed class FailsOnce : IDependency
+        {
+            private readonly Log _log;
+            private bool _failed;
+
+            public FailsOnce(Log log)
+            {
+                _log = log;
+            }
+
+            public void Init()
+            {
+                if (!_failed)
+                {
+                    _failed = true;
+                    throw new FormatException();
+                }
+
+                _log.Entries.Add("Init FailsOnce");
+            }
+
+            public void Setup()
+            {
+                _log.Entries.Add("Setup FailsOnce");
+            }
+        }
+
+        [Test]
+        public void An_Install_Retried_After_An_Init_Threw_Runs_No_Init_Twice()
+        {
+            // First comes before FailsOnce in the install, so its Init ran before the throw.
+            using var container = new TestContainer(c =>
+            {
+                c.RegisterSingleton<First>();
+                c.RegisterSingleton<FailsOnce>();
+            });
+            Assert.Throws<FormatException>(() => container.Install());
+
+            container.Install();
+
+            Assert.That(container.Log.Entries.Count(entry => entry == "Init First"), Is.EqualTo(1));
+            Assert.That(container.Log.Entries.Count(entry => entry == "Setup First"), Is.EqualTo(1));
+            Assert.That(container.Log.Entries, Does.Contain("Init FailsOnce").And.Contain("Setup FailsOnce"));
+            Assert.That(container.IsInstalled, Is.True);
+        }
     }
 }

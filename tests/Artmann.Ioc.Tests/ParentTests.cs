@@ -608,5 +608,89 @@ namespace Artmann.Ioc.Tests
 
             Assert.DoesNotThrow(child.Verify);
         }
+
+        public class OwnedByParent : IDisposable
+        {
+            public bool Disposed;
+
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+        }
+
+        public interface IOwned
+        {
+        }
+
+        public class OwnedPart : IOwned, IDisposable
+        {
+            public bool Disposed;
+
+            public void Dispose()
+            {
+                Disposed = true;
+            }
+        }
+
+        public interface IListed
+        {
+        }
+
+        public class ListedInParent : IListed
+        {
+        }
+
+        public class ListedInChild : IListed
+        {
+        }
+
+        public class HoldsListed
+        {
+            [Inject] public IReadOnlyList<IListed> all;
+        }
+
+        [Test]
+        public void A_Child_Factory_Returning_A_Parent_Object_Leaves_It_To_The_Parent()
+        {
+            using var parent = new TestContainer(c => c.RegisterSingleton<OwnedByParent>());
+            var child = new TestContainer(parent, c => c.RegisterSingleton<IDisposable>(() => parent.GetInstance<OwnedByParent>()));
+
+            Assert.That(child.GetInstance<IDisposable>(), Is.SameAs(parent.GetInstance<OwnedByParent>()));
+            child.Dispose();
+
+            Assert.That(parent.GetInstance<OwnedByParent>().Disposed, Is.False);
+        }
+
+        [Test]
+        public void A_Child_Factory_Still_Owns_What_It_Makes_Itself()
+        {
+            using var parent = new TestContainer(_ => { });
+            var child = new TestContainer(parent, c => c.RegisterSingleton<IOwned>(() => new OwnedPart()));
+            var made = (OwnedPart)child.GetInstance<IOwned>();
+
+            child.Dispose();
+
+            Assert.That(made.Disposed, Is.True);
+        }
+
+        [Test]
+        public void A_Parent_Wave_After_The_Child_Install_Refills_The_Child_Lists()
+        {
+            // The child installs first; the parent's install registers its part afterwards.
+            using var parent = new Installer(null, _ => { });
+            using var child = new Installer(parent, c =>
+            {
+                c.RegisterSingleton<ListedInChild>();
+                c.RegisterSingleton<HoldsListed>();
+            });
+            child.Install();
+            parent.RegisterSingleton<ListedInParent>();
+
+            parent.Install();
+
+            Assert.That(child.GetInstance<HoldsListed>().all,
+                Is.EqualTo(new object[] { parent.GetInstance<ListedInParent>(), child.GetInstance<ListedInChild>() }));
+        }
     }
 }

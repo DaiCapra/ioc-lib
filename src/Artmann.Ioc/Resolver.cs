@@ -62,7 +62,8 @@ public class Resolver : IDisposable
         Register(typeof(TService), new Source(Kind.Construct, typeof(TImplementation)));
     }
 
-    // The resolver owns what the factory returns, and disposes it, unless it is a singleton built already (an alias).
+    // The resolver owns what the factory returns and disposes it once, also when it is an alias of a singleton built
+    // here. An object a parent built (the factory got it from the parent) stays the parent's.
     public void RegisterSingleton<T>(Func<T> factory) where T : class
     {
         ArgumentNullException.ThrowIfNull(factory);
@@ -278,6 +279,22 @@ public class Resolver : IDisposable
     }
 
     internal Resolver? Parent => parent;
+
+    internal bool IsDisposing => disposing;
+
+    // True when a parent, or its parent, built the object as one of its singletons.
+    private bool ParentBuilt(object instance)
+    {
+        for (var up = parent; up != null; up = up.parent)
+        {
+            if (up.BuildPosition(instance) != int.MaxValue)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
 
     // True when a parent, or its parent, registers the type: this resolver would take it from there.
     internal bool ParentProvides(Type type)
@@ -510,11 +527,19 @@ public class Resolver : IDisposable
             var stack = Enter(type);
             try
             {
+                // A class made for each holder: new each time, its decorators too when it was registered as one. A
+                // decorated class nobody registered is built once, as the decorated service.
                 var source = registration.Source;
-                if (source.Kind == Kind.Transient && !decorators.ContainsKey(type))
+                if (source.Kind == Kind.Transient && (registration.Intended || !decorators.ContainsKey(type)))
                 {
                     var instance = CreateObject(source.Implementation!, null, null);
                     RunInitializers(instance);
+                    foreach (var decorator in DecoratorsOf(type))
+                    {
+                        instance = CreateObject(decorator, type, instance);
+                        RunInitializers(instance);
+                    }
+
                     registration.HandedOut = true;
                     return instance;
                 }
@@ -587,6 +612,12 @@ public class Resolver : IDisposable
                 return source.Instance!;
             case Kind.Factory:
                 var made = source.Factory!() ?? throw new InvalidOperationException($"The factory for {Name(service)} returned null.");
+                // A parent's singleton was initialized there, and the parent disposes it.
+                if (ParentBuilt(made))
+                {
+                    return made;
+                }
+
                 // An alias returns a singleton this resolver built already: InitializeOnce skips it.
                 InitializeOnce(made);
                 Track(made);

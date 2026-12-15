@@ -15,6 +15,8 @@ internal sealed class Verifier(Container container)
     private readonly HashSet<string> cycles = [];
     // For each unregistered class, the holders that get a copy of it, in the order they were found.
     private readonly Dictionary<Type, List<string>> copies = [];
+    // What each type needs, worked out once: a type that can't be made reports why once.
+    private readonly Dictionary<Type, List<(Type Needed, string Holder)>> needs = [];
 
     public List<string> Run()
     {
@@ -59,7 +61,7 @@ internal sealed class Verifier(Container container)
             var parentVerifier = new Verifier((Container)up);
             foreach (var registration in up.GetCurrentRegistrations())
             {
-                foreach (var (needed, _) in parentVerifier.Needs(registration.ServiceType))
+                foreach (var (needed, _) in parentVerifier.NeedsOf(registration.ServiceType))
                 {
                     if (up.Find(needed) == null && !up.ParentProvides(needed) && !Container.IsServiceList(needed)
                         && container.Find(needed) != null)
@@ -90,11 +92,17 @@ internal sealed class Verifier(Container container)
 
         if (!done.Add(type))
         {
+            // Each copy of an unregistered class makes its own copies of what it needs: count those holders again.
+            if (IsCopy(type))
+            {
+                Recount(type, [type]);
+            }
+
             return;
         }
 
         path.Add(type);
-        foreach (var (needed, holder) in Needs(type))
+        foreach (var (needed, holder) in NeedsOf(type))
         {
             if (container.Find(needed) == null)
             {
@@ -127,6 +135,38 @@ internal sealed class Verifier(Container container)
         }
 
         path.RemoveAt(path.Count - 1);
+    }
+
+    // A class the container would make for each holder: unregistered here and in every parent, and concrete.
+    private bool IsCopy(Type type)
+    {
+        return container.Find(type) == null && !container.ParentProvides(type) && !Container.IsServiceList(type) && IsConcrete(type);
+    }
+
+    // Adds a holder for every copy a copy of the type makes, down through copies of copies.
+    private void Recount(Type type, HashSet<Type> visiting)
+    {
+        foreach (var (needed, holder) in NeedsOf(type))
+        {
+            if (IsCopy(needed) && copies.TryGetValue(needed, out var holders))
+            {
+                holders.Add(holder);
+                if (visiting.Add(needed))
+                {
+                    Recount(needed, visiting);
+                }
+            }
+        }
+    }
+
+    private List<(Type Needed, string Holder)> NeedsOf(Type type)
+    {
+        if (!needs.TryGetValue(type, out var found))
+        {
+            needs[type] = found = Needs(type).ToList();
+        }
+
+        return found;
     }
 
     // What a type needs, each with where it is needed. A type that can't be made says why instead.
@@ -175,10 +215,17 @@ internal sealed class Verifier(Container container)
     }
 
     // A member of the class's own type stays empty (Container.Fill), so it needs nothing.
-    private static IEnumerable<(Type, string)> Members(Type type)
+    private IEnumerable<(Type, string)> Members(Type type)
     {
-        return InjectMembers.Of(type)
-            .Where(member => member.Type != type)
-            .Select(member => (member.Type, $"{type.Name}.{member.Name}"));
+        foreach (var member in InjectMembers.Of(type).Where(member => member.Type != type))
+        {
+            if (!member.CanSet)
+            {
+                problems.Add($"{type.Name}.{member.Name} is [Inject] but has no setter, so it can't be filled.");
+                continue;
+            }
+
+            yield return (member.Type, $"{type.Name}.{member.Name}");
+        }
     }
 }

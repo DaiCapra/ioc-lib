@@ -340,5 +340,50 @@ namespace Artmann.Ioc.Tests
 
             Assert.Throws<ObjectDisposedException>(() => container.GetInstance<IReadOnlyList<IPart>>());
         }
+
+        public class ListHolder
+        {
+            public ListHolder(IReadOnlyList<IPart> parts)
+            {
+                Parts = parts;
+            }
+
+            public IReadOnlyList<IPart> Parts { get; }
+        }
+
+        // Makes a list holder in its Init, after the wave's lists were filled.
+        public class MakesListInInit : IDependency
+        {
+            [Inject] private readonly Container _container;
+
+            public ListHolder Made;
+
+            public void Init()
+            {
+                Made = _container.Create<ListHolder>();
+            }
+
+            public void Setup()
+            {
+            }
+        }
+
+        public class ListPart : IPart
+        {
+        }
+
+        [Test]
+        public void A_List_First_Asked_For_During_Init_Is_Filled_When_Made()
+        {
+            using var container = new TestContainer(c =>
+            {
+                c.RegisterSingleton<ListPart>();
+                c.RegisterSingleton<MakesListInInit>();
+            });
+
+            container.Install();
+
+            Assert.That(container.GetInstance<MakesListInInit>().Made.Parts, Is.EqualTo(new[] { container.GetInstance<ListPart>() }));
+        }
     }
 }

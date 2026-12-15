@@ -27,7 +27,7 @@ internal static class InjectMembers
             {
                 if (field.IsDefined(typeof(InjectAttribute)) && seen.Add((field.DeclaringType, field.Name)))
                 {
-                    found.Add(new Member(field.Name, field.FieldType, field.SetValue));
+                    found.Add(new Member(field.Name, field.FieldType, true, field.SetValue));
                 }
             }
         }
@@ -38,7 +38,12 @@ internal static class InjectMembers
             {
                 if (property.IsDefined(typeof(InjectAttribute)) && seen.Add((property.DeclaringType, property.Name)))
                 {
-                    found.Add(new Member(property.Name, property.PropertyType, property.SetValue));
+                    // A property without a setter can't be filled: it says so instead of a reflection error.
+                    var name = property.Name;
+                    found.Add(property.CanWrite
+                        ? new Member(name, property.PropertyType, true, property.SetValue)
+                        : new Member(name, property.PropertyType, false, (_, _) => throw new InvalidOperationException(
+                            $"{type.Name}.{name} is [Inject] but has no setter, so it can't be filled.")));
                 }
             }
         }
@@ -46,5 +51,5 @@ internal static class InjectMembers
         return found.ToArray();
     }
 
-    public sealed record Member(string Name, Type Type, Action<object, object?> Set);
+    public sealed record Member(string Name, Type Type, bool CanSet, Action<object, object?> Set);
 }

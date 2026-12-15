@@ -14,9 +14,16 @@ public class Container : Resolver
     [ThreadStatic] private static Pending? pending;
 
     private readonly List<IDependency> initOrder = [];
+    // The services whose Init and whose Setup ran, so an install retried after one threw runs neither twice.
+    private readonly HashSet<IDependency> inited = new(ReferenceEqualityComparer.Instance);
+    private readonly HashSet<IDependency> setUp = new(ReferenceEqualityComparer.Instance);
     private bool registered;
     // The injected lists, one per element type. Guarded by its own lock.
     private readonly Dictionary<Type, IServiceList> lists = [];
+    // Set when the install first fills the lists: from then on a new list is filled when it is made.
+    private volatile bool listsFilled;
+    // The children, whose lists hold this container's services too: a wave here refills theirs. Its own lock.
+    private readonly List<WeakReference<Container>> children = [];
 
     public Container()
     {
@@ -25,6 +32,13 @@ public class Container : Resolver
     // An installer subclass passes its parent through its own constructor.
     public Container(Container? parent) : base(parent)
     {
+        if (parent != null)
+        {
+            lock (parent.children)
+            {
+                parent.children.Add(new WeakReference<Container>(this));
+            }
+        }
     }
 
     public bool IsInstalled { get; private set; }
@@ -148,7 +162,9 @@ public class Container : Resolver
 
     // An IReadOnlyList<T> nothing registered: the container's list of every service that is a T. It is no dependency
     // (asking builds nothing, so it can't make a cycle or change the build order). The install fills it at the start
-    // of each wave, before Init; a list first asked for after the install is filled when it is made.
+    // of each wave, before Init, and so does a wave of a parent's install; a list first asked for once the install
+    // has filled the lists is filled when it is made. A registration made outside an install isn't listed until the
+    // next wave.
     protected override bool TryUnregistered(Type type, [System.Diagnostics.CodeAnalysis.NotNullWhen(true)] out object? instance)
     {
         if (!IsServiceList(type))
@@ -169,7 +185,7 @@ public class Container : Resolver
             }
         }
 
-        if (fresh && IsInstalled)
+        if (fresh && listsFilled)
         {
             list.Fill(Services([]));
         }
@@ -203,21 +219,39 @@ public class Container : Resolver
 
     private void RefillLists()
     {
+        listsFilled = true;
         IServiceList[] all;
         lock (lists)
         {
-            if (lists.Count == 0)
-            {
-                return;
-            }
-
             all = [.. lists.Values];
         }
 
-        var services = Services([]);
-        foreach (var list in all)
+        if (all.Length > 0)
         {
-            list.Fill(services);
+            var services = Services([]);
+            foreach (var list in all)
+            {
+                list.Fill(services);
+            }
+        }
+
+        // A child that has filled its lists holds this container's services too. One that hasn't is left alone:
+        // filling would build its services before its own install.
+        foreach (var child in Children())
+        {
+            if (child.listsFilled && !child.IsDisposing)
+            {
+                child.RefillLists();
+            }
+        }
+    }
+
+    private List<Container> Children()
+    {
+        lock (children)
+        {
+            children.RemoveAll(reference => !reference.TryGetTarget(out _));
+            return [.. children.Select(reference => reference.TryGetTarget(out var child) ? child : null).OfType<Container>()];
         }
     }
 
@@ -281,17 +315,18 @@ public class Container : Resolver
     // each other.
     private IEnumerable InitializeSteps()
     {
-        var seen = new HashSet<IDependency>(ReferenceEqualityComparer.Instance);
         int registrationCount;
         do
         {
             registrationCount = GetCurrentRegistrations().Length;
 
-            // A registration a step: a service registered twice is one instance, seen once.
+            // A registration a step: a service registered twice is one instance, seen once. A service set up
+            // already, in an earlier wave or an install that threw, isn't in it.
             var wave = new List<IDependency>();
+            var seen = new HashSet<IDependency>(ReferenceEqualityComparer.Instance);
             foreach (var registration in GetCurrentRegistrations())
             {
-                if (GetInstance(registration.ServiceType) is IDependency dependency && seen.Add(dependency))
+                if (GetInstance(registration.ServiceType) is IDependency dependency && !setUp.Contains(dependency) && seen.Add(dependency))
                 {
                     wave.Add(dependency);
                 }
@@ -302,16 +337,18 @@ public class Container : Resolver
             // Before any Init, so Init and Setup see every service of the wave in a list.
             RefillLists();
             wave = wave.OrderBy(BuildPosition).ToList();
-            foreach (var dependency in wave)
+            foreach (var dependency in wave.Where(dependency => !inited.Contains(dependency)))
             {
                 initOrder.Add(dependency);
                 dependency.Init();
+                inited.Add(dependency);
                 yield return null;
             }
 
             foreach (var dependency in wave)
             {
                 dependency.Setup();
+                setUp.Add(dependency);
                 yield return null;
             }
         } while (GetCurrentRegistrations().Length != registrationCount);
